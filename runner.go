@@ -18,8 +18,8 @@ type Runner struct {
 }
 
 // NewRunner 根据配置创建执行器 Runner，未配置项使用 configx 默认值。
-func NewRunner(c configx.XxlJobConfig) *Runner {
-	cc := c.ToClientConfig()
+func NewRunner(c configx.ClientConfig) *Runner {
+	cc := c.WithDefaults()
 	client := NewXxlClient(cc)
 	log.Printf("[xxl-job] executor configured, appname=%s port=%d admin=%v", cc.AppName, cc.Port, cc.AdminAddr)
 	return &Runner{client: client}

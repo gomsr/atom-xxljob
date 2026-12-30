@@ -2,24 +2,16 @@ package configx
 
 import "time"
 
-const (
-	defaultAdminAddr = "http://localhost:8080/xxl-job-admin/"
-	defaultAppName   = "go-executor"
-	defaultPort      = 8081
-	defaultTimeout   = 5 * time.Second
-	defaultBeatTime  = 20 * time.Second
-)
-
 type Option func(*ClientConfig)
 
 func NewClientOptions(opts ...Option) ClientConfig {
 	options := ClientConfig{
-		AdminAddr:   []string{defaultAdminAddr},
+		AdminAddr:   []string{DefaultAdminAddr},
 		AccessToken: "",
-		AppName:     defaultAppName,
-		Port:        defaultPort,
-		Timeout:     defaultTimeout,
-		BeatTime:    defaultBeatTime,
+		AppName:     DefaultAppName,
+		Port:        DefaultPort,
+		Timeout:     DefaultTimeout,
+		BeatTime:    DefaultBeatTime,
 	}
 	for _, o := range opts {
 		o(&options)

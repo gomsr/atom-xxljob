@@ -1,25 +1,67 @@
 package configx
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
+const (
+	// DefaultAdminAddr 默认 xxl-job admin 地址
+	DefaultAdminAddr = "http://xxljob-admin-dev:8080/xxl-job-admin"
+	// DefaultAppName 默认执行器名称
+	DefaultAppName = "go-executor"
+	// DefaultPort 默认执行器内嵌 HTTP 服务端口
+	DefaultPort = 9998
+	// DefaultTimeout 默认调用 admin 接口超时时间
+	DefaultTimeout = 5 * time.Second
+	// DefaultBeatTime 默认向 admin 心跳续约间隔
+	DefaultBeatTime = 10 * time.Second
+)
+
+// ClientConfig 是 xxl-job 执行器配置，既用于 NewXxlClient/NewXxlClientOps，
+// 也可直接嵌入 go-zero 服务配置（json tag 与 YAML 字段同名，配合 conf.UseEnv() 支持 ${ENV} 展开）。
 type ClientConfig struct {
-	// xxl admin 地址
-	AdminAddr []string `mapstructure:"admin-addr" json:"admin-addr" yaml:"admin-addr"`
+	// AdminAddr 调度中心地址列表（带 /xxl-job-admin 上下文路径）
+	AdminAddr []string `mapstructure:"admin-addr" json:"AdminAddr" yaml:"admin-addr"`
+	// AccessToken 与 admin 一致的通信令牌，请求头 XXL-JOB-ACCESS-TOKEN
+	AccessToken string `mapstructure:"access-token" json:"AccessToken" yaml:"access-token"`
+	// AppName 执行器名称，需与 xxl-job admin「执行器管理」中的 AppName 一致
+	AppName string `mapstructure:"app-name" json:"AppName" yaml:"app-name"`
+	// Port 执行器内嵌 HTTP 服务监听端口（admin 调度/回调使用）
+	Port int `mapstructure:"port" json:"Port" yaml:"port"`
+	// Timeout 调用 admin 接口超时时间
+	Timeout time.Duration `mapstructure:"timeout" json:"Timeout" yaml:"timeout"`
+	// BeatTime 向 admin 心跳续约间隔，需小于 30s
+	BeatTime time.Duration `mapstructure:"beat-time" json:"BeatTime" yaml:"beat-time"`
+	// LogLevel 日志级别
+	LogLevel int `mapstructure:"log-level" json:"LogLevel" yaml:"log-level"`
+}
 
-	//token
-	AccessToken string `mapstructure:"access-token" json:"access-token" yaml:"access-token"`
+// WithDefaults 归一化配置并补齐默认值。
+func (c ClientConfig) WithDefaults() ClientConfig {
+	addrs := make([]string, 0, len(c.AdminAddr))
+	for _, addr := range c.AdminAddr {
+		addr = strings.TrimRight(strings.TrimSpace(addr), "/")
+		if addr != "" {
+			addrs = append(addrs, addr)
+		}
+	}
+	if len(addrs) == 0 {
+		addrs = []string{DefaultAdminAddr}
+	}
+	c.AdminAddr = addrs
 
-	//执行期名
-	AppName string `mapstructure:"app-name" json:"app-name" yaml:"app-name"`
-
-	//执行器端口
-	Port int `mapstructure:"port" json:"port" yaml:"port"`
-
-	//请求admin超时时间
-	Timeout time.Duration `mapstructure:"timeout" json:"timeout" yaml:"timeout"`
-
-	//执行器续约时间（超过30秒不续约admin会移除执行器，请设置到30秒以内）
-	BeatTime time.Duration `mapstructure:"beat-time" json:"beat-time" yaml:"beat-time"`
-
-	LogLevel int `mapstructure:"log-level" json:"log-level" yaml:"log-level"`
+	if c.AppName == "" {
+		c.AppName = DefaultAppName
+	}
+	if c.Port <= 0 {
+		c.Port = DefaultPort
+	}
+	if c.Timeout <= 0 {
+		c.Timeout = DefaultTimeout
+	}
+	if c.BeatTime <= 0 {
+		c.BeatTime = DefaultBeatTime
+	}
+	return c
 }
