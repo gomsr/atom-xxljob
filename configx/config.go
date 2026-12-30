@@ -22,19 +22,19 @@ const (
 // 也可直接嵌入 go-zero 服务配置（tag 统一为 kebab-case，配合 conf.UseEnv() 支持 ${ENV} 展开）。
 type ClientConfig struct {
 	// AdminAddr 调度中心地址列表（带 /xxl-job-admin 上下文路径）
-	AdminAddr []string `mapstructure:"admin-addr" json:"admin-addr" yaml:"admin-addr"`
+	AdminAddr []string `mapstructure:"admin-addr" json:"admin-addr,optional" yaml:"admin-addr"`
 	// AccessToken 与 admin 一致的通信令牌，请求头 XXL-JOB-ACCESS-TOKEN
-	AccessToken string `mapstructure:"access-token" json:"access-token" yaml:"access-token"`
+	AccessToken string `mapstructure:"access-token" json:"access-token,optional" yaml:"access-token"`
 	// AppName 执行器名称，需与 xxl-job admin「执行器管理」中的 App Name 一致
-	AppName string `mapstructure:"app-name" json:"app-name" yaml:"app-name"`
+	AppName string `mapstructure:"app-name" json:"app-name,optional" yaml:"app-name"`
 	// Port 执行器内嵌 HTTP 服务监听端口（admin 调度/回调使用）
-	Port int `mapstructure:"port" json:"port" yaml:"port"`
+	Port int `mapstructure:"port" json:"port,optional" yaml:"port"`
 	// Timeout 调用 admin 接口超时时间
-	Timeout time.Duration `mapstructure:"timeout" json:"timeout" yaml:"timeout"`
+	Timeout time.Duration `mapstructure:"timeout" json:"timeout,optional" yaml:"timeout"`
 	// BeatTime 向 admin 心跳续约间隔，需小于 30s
-	BeatTime time.Duration `mapstructure:"beat-time" json:"beat-time" yaml:"beat-time"`
+	BeatTime time.Duration `mapstructure:"beat-time" json:"beat-time,optional" yaml:"beat-time"`
 	// LogLevel 日志级别
-	LogLevel int `mapstructure:"log-level" json:"log-level" yaml:"log-level"`
+	LogLevel int `mapstructure:"log-level" json:"log-level,optional" yaml:"log-level"`
 }
 
 // WithDefaults 归一化配置并补齐默认值。
