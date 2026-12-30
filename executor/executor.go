@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"github.com/valyala/fasthttp"
 	"net"
+	"sync"
 )
 
 type Executor struct {
 	AppName    string
 	Port       int
 	httpServer *fasthttp.Server
+	mu         sync.Mutex
 	cancel     func() error
 }
 
@@ -86,12 +88,20 @@ func (e *Executor) Run() error {
 	if err != nil {
 		panic(err)
 	}
+	e.mu.Lock()
 	e.cancel = func() error {
 		return ln.Close()
 	}
+	e.mu.Unlock()
 	return e.httpServer.Serve(ln)
 }
 
 func (e *Executor) Close() error {
-	return e.cancel()
+	e.mu.Lock()
+	cancel := e.cancel
+	e.mu.Unlock()
+	if cancel == nil {
+		return nil
+	}
+	return cancel()
 }
