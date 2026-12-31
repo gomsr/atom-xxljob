@@ -85,10 +85,17 @@ func getIp() string {
 	panic("Unable to determine local IP address (non loopback). Exiting.")
 }
 
+// Run 监听端口并阻塞提供 HTTP 服务；监听失败返回 error（不再 panic）。
 func (e *Executor) Run() error {
+	return e.RunWithReady(nil)
+}
+
+// RunWithReady 在端口监听成功后、开始 Serve 前调用 ready（用于注册执行器，
+// 保证端口冲突时不会被注册上线，对齐 Java EmbedServer 先 bind 再启动注册线程）。
+func (e *Executor) RunWithReady(ready func()) error {
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", e.Port))
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("listen :%d: %w", e.Port, err)
 	}
 	e.mu.Lock()
 	if e.closed {
@@ -100,6 +107,9 @@ func (e *Executor) Run() error {
 		return ln.Close()
 	}
 	e.mu.Unlock()
+	if ready != nil {
+		ready()
+	}
 	return e.httpServer.Serve(ln)
 }
 

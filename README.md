@@ -43,8 +43,8 @@ func main() {
 	// 也可以用 xxl.WrapJob("任务名", func() error) 包装不依赖 ctx 的业务函数
 	runner.RegisterJob(HandlerHelloWorld, HelloWorld)
 
-	runner.Start()        // 非阻塞启动：注册 + 心跳 + 监听调度
-	defer runner.Stop()   // 进程退出前反注册
+	runner.Start()      // 非阻塞启动：注册 + 心跳 + 监听调度；端口冲突等启动错误会打印日志
+	defer runner.Stop() // 进程退出前反注册
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
@@ -80,7 +80,7 @@ func HelloWorld(ctx context.Context) error {
 任务 handler 有两种注册方式：
 
 - **直接注册**：`runner.RegisterJob(name, handler)`，handler 签名固定为 `func(ctx context.Context) error`（`handler.JobHandlerFunc`）；需要 init/destroy 钩子时用 `runner.RegisterJobWithLifecycle(name, handler, init, destroy)`（在 job goroutine 起停时各调一次，钩子 panic 不会崩溃进程）；
-- **WrapJob 包装**：业务函数不需要 ctx 时，用 `xxl.WrapJob("任务名", func() error) error` 包装普通函数，统一记录执行器日志并把 error 回传 admin：
+- **WrapJob 包装**：业务函数不需要 ctx 时，用 `xxl.WrapJob("任务名", func() error) error` 包装普通函数，统一记录执行器日志并把 error 回传 admin；需要响应 `executorTimeout` 或 `/kill` 取消时用 `xxl.WrapJobCtx("任务名", func(ctx context.Context) error)`，业务侧监听 `ctx.Done()`（如 `db.QueryContext(ctx, ...)`）：
 
 ```go
 runner.RegisterJob("bizJobJobHandler", xxl.WrapJob("示例任务", func() error {
@@ -161,7 +161,7 @@ runner.RegisterJobWithLifecycle("shardingJobHandler", func(ctx context.Context) 
 
 ## 注意事项
 
-- **网络连通性**：调度链路是 admin → 执行器的 `POST http://<执行器IP>:9998/trigger`（3.5.0，原 `/run` 已改名），所以 admin 必须能直接访问执行器容器/主机的 `port`。Docker 部署时两者要在同一网络，且注意容器重建后 IP 变化、注册表残留旧地址的问题。
+- **网络连通性**：调度链路是 admin → 执行器的 `POST http://<执行器IP>:9998/trigger`（3.5.0，原 `/run` 已改名），所以 admin 必须能直接访问执行器容器/主机的 `port`。Docker 部署时两者要在同一网络，且注意容器重建后 IP 变化、注册表残留旧地址的问题。端口绑定失败时不会注册执行器，`Runner.Start` 会打印 `executor run failed` 日志。
 - **注册 IP**：执行器按网卡遍历取第一个非 loopback IPv4 注册，多网卡/多容器网络的部署要确保 admin 路由可达该 IP。
 - **心跳**：`beat-time` 必须小于 admin 的 30s 心跳超时，否则执行器会被判下线。
 - **优雅退出**：进程退出前务必调用 `Stop()`（或 `ExitApplication()`），否则 admin 上会残留注册信息直到心跳过期；`Stop()` 会先等待运行中/排队任务最多 5s，再取消未完成任务、flush 回调队列并反注册。

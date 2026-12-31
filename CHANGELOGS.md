@@ -49,16 +49,26 @@
   - 回调 worker 启停同步：`StartCallback`/`StopCallback`/`CallbackAdmin` 用 `callbackMu` 串行化，停机后回调退化为同步投递，修复停机窗口内回调进入无人消费 channel 丢失
   - `Executor`/`XxlClient` 增加 `closed` 标记，修复 `Close` 早于 `Run` 时端口监听、日志清理线程仍被启动的窗口
   - 清理无用锁与接口：移除 `RequestProcess` 未使用的 `sync.RWMutex`、移除无调用方的 `JobQueue.StopJob()`，`ScriptHandler` 由 `RWMutex` 改为 `Mutex`，`JobRunParam` 取消函数字段改为非导出（统一走 `SetCancelFunc`/`CancelCurrent`），取消日志同步写入
+- **启动顺序、超时与触发校验健壮性**（`executor/executor.go`，`xxl_client.go`，`handler/job_handler.go`，`handler/execute_handler.go`，`handler/request_process.go`，`runner.go`）
+  - 先监听端口成功后再注册执行器并启动心跳/日志清理（`Executor.RunWithReady`）；端口占用返回 `error` 不再 panic，绑定失败时不会虚假注册上线
+  - `executorTimeout` 由 queue 侧 watchdog 在到点时立即上报 `502` + `job execute timeout `；到点后取消 ctx，并等待旧 goroutine 退出再继续消费队列（避免 Go 无法强杀时同名任务并发执行）
+  - `glueType` 校验：非法/空值返回 `glueType[...] is not valid.`，修复 `GLUE_` 前缀截取越界 panic；触发分发按 `glueType == BEAN` 判定（对齐 Java）
+  - 新增 `xxl.WrapJobCtx(name, func(ctx context.Context) error)`，业务函数可监听 ctx 响应超时与 `/kill`
+  - `Runner.Start()` 保持无返回值；端口冲突等启动错误会打印 `[xxl-job] executor run failed: ...` 日志（不再 panic），且因先监听后注册不会虚假上线
+  - `GetParam` 的 `k=v` 解析改用 `strings.Cut` 并 trim：值内 `=` 不再被截断，空 key/value 正确处理（复杂 JSON 等参数仍建议用 `GetJobParam`）
 - **文档**（`README.md`，`doc/api/README.md`，`test/main.go`）
 
 ## 与 Java 3.5.0 仍未对齐的行为
 
-详见 [doc/api/README.md](doc/api/README.md)，摘要：
+完整清单见 [doc/api/README.md](doc/api/README.md)，摘要：
 
-- `executorTimeout` 为协作式取消，Go 无法强杀不监听 ctx 的 BEAN goroutine；不支持 `GLUE_GROOVY`（仅 5 种脚本，缺 `GLUE_PYTHON2`，PowerShell 命令为 `powershell` 而非 `pwsh`）
-- `JobQueue` 空闲即销毁，init/destroy 在高频短任务下反复触发；且未做空闲 90s 保活
-- `CheckBlockStrategy` 与 `PutJobToQueue` 间存在并发窗口；HTTP 服务端 3s 读写超时、4MB 请求体
-- 部分错误文案与 Java 不同（如中文提示、glueEnabled 文案用 `GLUE_SHELL` 而非 `GLUE(Shell)`）；回调失败写 joblog 的文案不带 admin 返回内容；`handleMsg` 截断按 rune（Java 按 UTF-16 字符数）
+- `executorTimeout` 取消是协作式的（到点立即 502 并等待旧 goroutine 退出再消费该队列）；`/kill`、COVER_EARLY、stale 重建不等旧业务退出；`CheckBlockStrategy` 与 `PutJobToQueue` 间存在并发窗口
+- `JobQueue` 空闲即销毁、无 90s 保活（未用 lifecycle 钩子时无实际影响）
+- GLUE 差异：不支持 `GLUE_GROOVY`、缺 `GLUE_PYTHON2`、PowerShell 用 `powershell` 而非 `pwsh`、脚本未设 `WaitDelay`
+- 停机顺序与 Java `destroy()` 不同（Go 先等待再取消/反注册，且不 join 任务 goroutine）
+- 缺配置项 `ip`/`address`/`logPath`/`enabled`，`LogLevel` 为死配置；日志写失败静默；`ExitApplication` 与 `Close` 拆分
+- HTTP 服务端 3s 读写超时/4MB 请求体/并发 1024（Java 5MB + 空闲 90s + 线程池 200/队列 2000）；`beat-time` 10s vs Java 30s、`timeout` 5s vs 3s
+- 回调队列容量硬编码 1024；`GetParam` 仅支持逗号分隔 `k=v`；部分文案/默认值/`handleMsg` 截断按 rune 等展示差异
 
 > 本次改动尚未提交/打 tag。
 

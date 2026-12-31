@@ -258,13 +258,61 @@ func (jq *JobQueue) asyRunJob(gen uint64) {
 				jq.reportKilled(rp)
 				return
 			}
-			runErr := jq.Execute(jq.JobId, jq.GlueType, rp)
-			// cancel 可能已上报 kill 回调
-			if atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
-				jq.Callback(rp.LogId, rp.LogDateTime, runErr)
-			}
+			jq.executeWithTimeout(rp)
 		}
 	}()
+}
+
+// executeWithTimeout 在 executorTimeout 到点时立即上报 502 并取消 ctx；
+// 与 Java 不同的是，之后会等待旧任务 goroutine 真正退出再继续消费队列，
+// 避免 Go 协作式取消无法强杀时同名任务并发执行造成数据重叠。
+func (jq *JobQueue) executeWithTimeout(rp *JobRunParam) {
+	if rp.ExecutorTimeout <= 0 {
+		runErr := jq.Execute(jq.JobId, jq.GlueType, rp)
+		// cancel 可能已上报 kill 回调
+		if atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
+			jq.Callback(rp.LogId, rp.LogDateTime, runErr)
+		}
+		return
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runErr := jq.Execute(jq.JobId, jq.GlueType, rp)
+		if atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
+			jq.Callback(rp.LogId, rp.LogDateTime, runErr)
+		}
+	}()
+
+	timer := time.NewTimer(time.Duration(rp.ExecutorTimeout) * time.Second)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return
+	case <-timer.C:
+		rp.CancelCurrent()
+		if atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
+			logger.Info(jobLogCtx(jq.JobId, rp), "<br>----------- xxl-job job execute timeout")
+			jq.Callback(rp.LogId, rp.LogDateTime, &JobError{Code: HandleCodeTimeout, Msg: "job execute timeout "})
+		}
+		// 已到点上报 502；等待旧 goroutine 退出后再继续消费队列，
+		// 避免 Go 无法强杀 goroutine 时下一次调度与旧任务并发执行。
+		<-done
+	}
+}
+
+// jobLogCtx 构造只带日志定位信息的上下文（用于队列侧写执行日志）。
+func jobLogCtx(jobId int32, rp *JobRunParam) context.Context {
+	logParam := map[string]interface{}{
+		"logId":       rp.LogId,
+		"logDateTime": rp.LogDateTime,
+		"jobId":       jobId,
+		"jobName":     rp.JobName,
+		"jobFunc":     rp.JobTag,
+	}
+	jobParam := map[string]map[string]interface{}{"logParam": logParam}
+	return context.WithValue(context.Background(), "jobParam", jobParam)
 }
 
 // safeLifecycle mirrors Java JobThread's try/catch around handler.init/destroy:
@@ -376,7 +424,7 @@ func (j *JobHandler) WaitIdle(timeout time.Duration) bool {
 }
 
 func (j *JobHandler) resolveHandler(trigger *transport.TriggerParam) (ExecuteHandler, error) {
-	if trigger.ExecutorHandler != "" {
+	if trigger.GlueType == "BEAN" {
 		j.RLock()
 		fun, ok := j.jobMap[trigger.ExecutorHandler]
 		initFn := j.initFuncs[trigger.ExecutorHandler]
@@ -449,7 +497,7 @@ func (j *JobHandler) PutJobToQueue(trigger *transport.TriggerParam) error {
 			j.Unlock()
 			return nil
 		}
-		if trigger.ExecutorHandler != "" {
+		if trigger.ExecutorHandler != "" && trigger.GlueType == "BEAN" {
 			if _, exists := j.jobMap[trigger.ExecutorHandler]; !exists {
 				j.Unlock()
 				return errors.New("bean job handler not found")
@@ -501,16 +549,7 @@ func (j *JobHandler) finishCancel(qu *JobQueue, jobId int32, reason string) {
 	if cur != nil && atomic.LoadInt32(&cur.callbackDone) == 0 {
 		cur.CancelCurrent()
 		if atomic.CompareAndSwapInt32(&cur.callbackDone, 0, 1) {
-			jobParam := make(map[string]map[string]interface{})
-			logParam := make(map[string]interface{})
-			logParam["logId"] = cur.LogId
-			logParam["logDateTime"] = cur.LogDateTime
-			logParam["jobId"] = jobId
-			logParam["jobName"] = cur.JobName
-			logParam["jobFunc"] = cur.JobTag
-			jobParam["logParam"] = logParam
-			ctx := context.WithValue(context.Background(), "jobParam", jobParam)
-			logger.Info(ctx, "job canceled by admin!", reason)
+			logger.Info(jobLogCtx(jobId, cur), "job canceled by admin!", reason)
 			if qu.CancelCallback != nil {
 				qu.CancelCallback([]*transport.HandleCallbackParam{{
 					LogId:       cur.LogId,

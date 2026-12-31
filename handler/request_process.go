@@ -153,10 +153,13 @@ func (r *RequestProcess) precheckTrigger(t *transport.TriggerParam) string {
 	if t == nil {
 		return "invalid request, trigger body empty."
 	}
+	if !validGlueType(t.GlueType) {
+		return "glueType[" + t.GlueType + "] is not valid."
+	}
 	if strings.HasPrefix(t.GlueType, constants.GluePrefix) && !r.GlueEnabled {
 		return "fail, current glue type [" + t.GlueType + "] not supported."
 	}
-	if t.ExecutorHandler != "" && !r.JobHandler.HasJobHandler(t.ExecutorHandler) {
+	if t.GlueType == "BEAN" && !r.JobHandler.HasJobHandler(t.ExecutorHandler) {
 		return "job handler [" + t.ExecutorHandler + "] not found."
 	}
 	return ""

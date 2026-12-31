@@ -103,18 +103,18 @@ func (c *XxlClient) Run() error {
 	}
 	c.mu.Unlock()
 
-	logger.InitLogPath()
-	c.requestHandler.RegisterExecutor()
-
-	c.mu.Lock()
-	if c.closed {
+	_ = logger.InitLogPath()
+	// 先监听端口，绑定成功后再注册执行器并启动心跳/日志清理（对齐 Java EmbedServer 启动顺序）
+	return c.executor.RunWithReady(func() {
+		c.mu.Lock()
+		if c.closed {
+			c.mu.Unlock()
+			return
+		}
+		c.stopLogClean = logger.StartLogClean(c.logRetentionDays)
 		c.mu.Unlock()
-		c.requestHandler.RemoveRegisterExecutor()
-		return errors.New("xxl client already closed")
-	}
-	c.stopLogClean = logger.StartLogClean(c.logRetentionDays)
-	c.mu.Unlock()
-	return c.executor.Run()
+		c.requestHandler.RegisterExecutor()
+	})
 }
 
 func (c *XxlClient) Close() error {

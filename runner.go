@@ -34,7 +34,7 @@ func (r *Runner) RegisterJob(name string, fn handler.JobHandlerFunc) {
 	r.client.RegisterJob(name, fn)
 }
 
-// Start 在后台启动执行器（注册 + 内嵌 HTTP 服务），不阻塞调用方。
+// Start 在后台启动执行器（注册 + 内嵌 HTTP 服务），不阻塞调用方；启动失败打印日志。
 func (r *Runner) Start() {
 	if r == nil || r.client == nil {
 		return
@@ -76,11 +76,30 @@ func (r *Runner) Stop() {
 }
 
 // WrapJob 统一记录执行器日志（admin 日志详情可见）和控制台日志，并把错误回传给 admin。
+// 业务函数不需要 ctx 时使用；需要感知 executorTimeout / /kill 取消时用 WrapJobCtx。
 func WrapJob(name string, fn func() error) handler.JobHandlerFunc {
 	return func(ctx context.Context) error {
 		log.Printf("[xxl-job] %s start", name)
 		logger.Info(ctx, "xxl-job job start: "+name)
 		if err := fn(); err != nil {
+			log.Printf("[xxl-job] %s failed: %v", name, err)
+			logger.Info(ctx, fmt.Sprintf("xxl-job job failed: %s, err=%v", name, err))
+			return err
+		}
+		log.Printf("[xxl-job] %s success", name)
+		logger.Info(ctx, "xxl-job job success: "+name)
+		return nil
+	}
+}
+
+// WrapJobCtx 与 WrapJob 相同，但把 ctx 传给业务函数：
+// 配置了 executorTimeout 或收到 /kill（COVER_EARLY/停机）时 ctx 会被取消，
+// 业务侧监听 ctx.Done()（如 db.QueryContext(ctx, ...)）即可及时退出。
+func WrapJobCtx(name string, fn func(ctx context.Context) error) handler.JobHandlerFunc {
+	return func(ctx context.Context) error {
+		log.Printf("[xxl-job] %s start", name)
+		logger.Info(ctx, "xxl-job job start: "+name)
+		if err := fn(ctx); err != nil {
 			log.Printf("[xxl-job] %s failed: %v", name, err)
 			logger.Info(ctx, fmt.Sprintf("xxl-job job failed: %s, err=%v", name, err))
 			return err

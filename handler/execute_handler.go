@@ -37,6 +37,24 @@ var scriptCmd = map[string]string{
 	"GLUE_POWERSHELL": "powershell",
 }
 
+// validGlueType 校验 glueType 是否合法：BEAN / 已支持的脚本类型，
+// 以及 Go 暂不支持但需要返回明确提示的 GLUE_GROOVY、GLUE_PYTHON2。
+func validGlueType(glueType string) bool {
+	if glueType == "BEAN" || glueType == "GLUE_GROOVY" || glueType == "GLUE_PYTHON2" {
+		return true
+	}
+	_, ok := scriptMap[glueType]
+	return ok
+}
+
+func unsupportedGlueMsg(glueType string) string {
+	desc := glueType
+	if strings.HasPrefix(glueType, constants.GluePrefix) && len(glueType) > constants.GluePrefixLen {
+		desc = strings.ToLower(glueType[constants.GluePrefixLen:])
+	}
+	return "暂不支持" + desc + "脚本"
+}
+
 type ExecuteHandler interface {
 	ParseJob(trigger *transport.TriggerParam) (runParam *JobRunParam, err error)
 	Execute(jobId int32, glueType string, runParam *JobRunParam) error
@@ -59,7 +77,7 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 		jobParamMap["logParam"] = logParam
 		ctx := context.WithValue(context.Background(), "jobParam", jobParamMap)
 
-		msg := "暂不支持" + strings.ToLower(trigger.GlueType[constants.GluePrefixLen:]) + "脚本"
+		msg := unsupportedGlueMsg(trigger.GlueType)
 		logger.Info(ctx, "job parse error:", msg)
 		return jobParam, errors.New(msg)
 	}
@@ -236,16 +254,20 @@ func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRu
 
 	inputParam := make(map[string]interface{})
 	if trigger.ExecutorParams != "" {
-		params := strings.Split(trigger.ExecutorParams, ",")
-		if len(params) > 0 {
-			for _, param := range params {
-				if param != "" {
-					jobP := strings.Split(param, "=")
-					if len(jobP) > 1 {
-						inputParam[jobP[0]] = jobP[1]
-					}
-				}
+		for _, param := range strings.Split(trigger.ExecutorParams, ",") {
+			param = strings.TrimSpace(param)
+			if param == "" {
+				continue
 			}
+			key, val, ok := strings.Cut(param, "=")
+			if !ok {
+				continue
+			}
+			key = strings.TrimSpace(key)
+			if key == "" {
+				continue
+			}
+			inputParam[key] = strings.TrimSpace(val)
 		}
 	}
 
