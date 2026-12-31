@@ -2,6 +2,8 @@
 
 本目录存放 xxl-job **3.5.0** 调度协议的 swagger（OpenAPI 3.0.3）定义，是 `atom-xxljob`（Go 执行器库）与 Java admin / Go admin（atom-xxljob-admin）之间通讯的契约文档。协议改动时请先更新这里的定义，再对齐两端的实现。
 
+**文档范围**：只覆盖 executor 参与的 8 个接口（executor 服务端 5 个 + executor 作为客户端调 admin 的 3 个）。admin `/api/{uri}` 下另有 6 个任务管理 OpenAPI（addJob/updateJob/removeJob/startJob/stopJob/triggerJob，供外部系统调用），executor 不参与，不在本文档范围内（见 atom-xxljob-admin 的 `doc/PROTOCOL.md`）。
+
 ## 文件清单
 
 | 文件 | 方向 | 角色 | 接口 |
@@ -49,12 +51,12 @@ cron 到点
 5. **双 header 鉴权**：所有 `/api/*` 和 executor 服务端接口都要求 `XXL-JOB-APPNAME`，token 从全局唯一改为按执行器分组（`xxl_job_group.access_token`）；
 6. admin/executor **必须同版本配套升级**：任一侧停留 2.4.x 都会因路径、body 结构、header 校验不匹配而 401/404。
 
-## 已知实现差异（Go 版 atom-xxljob）
+## 与 Java 版的行为差异（升级排查参考，2026-12-31 核对）
 
-升级或排查时注意与 Java 行为的差异（详见对话记录，2026-12-31 核对结论）：
+协议层（报文、路由、鉴权、DTO）已与 Java 3.5.0 对齐，以下仅记录**运行时行为与 Java 不一致**的点，排查问题时先对照这里，避免误判为 bug：
 
-- `/trigger` 为**异步校验**：Java 同步校验 handler 存在 / GLUE 支持 / DISCARD_LATER 阻塞并立即返回 `code=500`；Go 版响应恒为 200，失败经 `/api/callback` 上报（admin 侧表现为 trigger_code=200 + handle_code=500，走执行失败告警而非触发失败）；
-- `executorTimeout` 字段接收但未生效（Java 超时会 kill 任务）；
-- 未实现 3.5.0 的 `glueEnabled` 开关（按执行器关闭非 BEAN 任务）；
-- 阻塞策略/脚本错误的部分文案为中文（如 `job正在执行，丢弃本地调度`），仅展示差异；
-- `/api/` 下 admin 还提供 `addJob/updateJob/removeJob/startJob/stopJob/triggerJob` 任务管理 OpenAPI（3.5.0 新增），executor 不调用，本文档未收录。
+- **阻塞策略判断是异步的**：Java 在 `/trigger` 内同步判断 DISCARD_LATER/COVER_EARLY 并立即返回 500；Go 版只同步校验 GLUE 开关和 BEAN handler 是否注册，阻塞策略在入队消费侧判断，失败经回调上报（admin 侧表现为 trigger_code=200 + handle_code=500）；
+- **`executorTimeout` 是协作式取消**：BEAN 任务到点触发 `context` cancel，业务函数需监听 ctx 才会退出——Go 无法强杀 goroutine，不感知 ctx 的阻塞任务不会被中断（脚本任务除外，`CommandContext` 会直接 kill 进程）；
+- **停机等待是轮询实现**：`Runner.Stop()` 停机前等待运行中/排队任务完成最多 5s（对齐 Java 语义），实现为轮询而非事件通知，最长增加 5s 停机耗时；
+- **部分文案为中文**：阻塞策略/脚本错误的错误消息（如 `job正在执行，丢弃本地调度`），仅展示差异，协议字段不受影响。
+

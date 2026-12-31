@@ -34,10 +34,12 @@ func main() {
 		AppName: "demo-app",
 		// 执行器内嵌 HTTP 服务端口（admin 调度/回调使用），不要与其他服务端口冲突
 		Port: 9998,
-		// admin 地址列表（带 /xxl-job-admin 上下文路径），支持多个做容灾
-		AdminAddr: []string{"http://127.0.0.1:8080/xxl-job-admin"},
-		// 与 admin 一致的通信令牌，请求头 XXL-JOB-ACCESS-TOKEN，admin 未开启可留空
-		AccessToken: "default_token",
+	// admin 地址列表，3.5.0 已移除 /xxl-job-admin 上下文路径，直接根路径即可
+	AdminAddr: []string{"http://127.0.0.1:8080"},
+	// 3.5.0 起按执行器分组校验：必须与 admin 控制台「执行器管理」中该 AppName
+	// 分组配置的 AccessToken 一致（存 xxl_job_group.access_token），不再是全局配置。
+	// 可用环境变量覆盖：XXL_JOB_TOKEN=xxx go run ./test
+	AccessToken: envOr("XXL_JOB_TOKEN", "default_token"),
 		// 调用 admin 接口的超时时间
 		Timeout: 5 * time.Second,
 		// 向 admin 心跳续约间隔，需小于 30s（admin 心跳超时为 30s）
@@ -60,6 +62,14 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 	<-quit
+}
+
+// envOr 返回环境变量值，未设置时用 fallback。
+func envOr(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
 }
 
 // HelloWorld 直接作为 handler 注册：返回非 nil error 即视为本次执行失败

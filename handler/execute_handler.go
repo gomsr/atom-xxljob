@@ -101,6 +101,7 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 		JobName:               trigger.ExecutorHandler,
 		JobTag:                path,
 		InputParam:            inputParam,
+		ExecutorTimeout:       trigger.ExecutorTimeout,
 		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
 	}
 	if trigger.BroadcastTotal > 0 {
@@ -152,7 +153,12 @@ func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunPa
 
 	cancelCtx, canFun := context.WithCancel(context.Background())
 	defer canFun()
-
+	// 任务超时（协作式）：脚本进程由 CommandContext 直接 kill，对齐 Java executorTimeout
+	if runParam.ExecutorTimeout > 0 {
+		var cancelTimeout context.CancelFunc
+		cancelCtx, cancelTimeout = context.WithTimeout(cancelCtx, time.Duration(runParam.ExecutorTimeout)*time.Second)
+		defer cancelTimeout()
+	}
 	runParam.CurrentCancelFunc = canFun
 	cmd := exec.CommandContext(cancelCtx, scriptCmd[glueType], args...)
 	logger.Info(ctx, fmt.Sprintf("Script Execute. jobId:%d,logPath:%s,cmd:%s", jobId, logPath, strings.Join(args, " ")))
@@ -199,6 +205,7 @@ func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRu
 		JobName:               trigger.ExecutorHandler,
 		JobTag:                funName,
 		InputParam:            inputParam,
+		ExecutorTimeout:       trigger.ExecutorTimeout,
 		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
 	}
 	return jobParam, err
@@ -222,6 +229,13 @@ func (b *BeanHandler) Execute(jobId int32, _ string, runParam *JobRunParam) (err
 
 	valueCtx, canFun := context.WithCancel(context.Background())
 	defer canFun()
+	// 任务超时（协作式取消）：到点触发 cancel，业务函数需监听 ctx 才会退出；
+	// Go 无法强制杀 goroutine，不感知 ctx 的阻塞任务仍需 /kill 或人工干预。
+	if runParam.ExecutorTimeout > 0 {
+		var cancelTimeout context.CancelFunc
+		valueCtx, cancelTimeout = context.WithTimeout(valueCtx, time.Duration(runParam.ExecutorTimeout)*time.Second)
+		defer cancelTimeout()
+	}
 
 	runParam.CurrentCancelFunc = canFun
 	ctx := context.WithValue(valueCtx, "jobParam", jobParam)

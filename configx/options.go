@@ -66,3 +66,10 @@ func WithLogLevel(level int) Option {
 		o.LogLevel = level
 	}
 }
+
+// WithGlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（默认 true，安全场景可关闭）
+func WithGlueEnabled(enabled bool) Option {
+	return func(o *ClientConfig) {
+		o.GlueEnabled = &enabled
+	}
+}

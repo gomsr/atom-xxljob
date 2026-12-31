@@ -7,6 +7,7 @@ import (
 	"log"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/gomsr/atom-xxljob/logger"
 	"github.com/gomsr/atom-xxljob/queue"
@@ -33,6 +34,7 @@ type JobRunParam struct {
 	InputParam            map[string]interface{}
 	ShardIdx              int32
 	ShardTotal            int32
+	ExecutorTimeout       int32 // 任务超时时间（秒），大于 0 时生效（协作式取消）
 	CurrentCancelFunc     context.CancelFunc
 	ExecutorBlockStrategy string
 }
@@ -101,6 +103,41 @@ func (j *JobHandler) HasRunning(jobId int32) bool {
 		}
 	}
 	return false
+}
+
+// HasJobHandler 判断 BEAN 任务 handler 是否已注册（trigger 同步校验用）。
+func (j *JobHandler) HasJobHandler(name string) bool {
+	j.RLock()
+	defer j.RUnlock()
+	if j.jobMap == nil {
+		return false
+	}
+	_, ok := j.jobMap[name]
+	return ok
+}
+
+// WaitIdle 等待所有任务队列空闲（无运行中且无积压），最多等待 timeout；
+// 返回是否在超时前全部空闲。用于优雅停机（对齐 Java 3.3.2+ 停机等待）。
+func (j *JobHandler) WaitIdle(timeout time.Duration) bool {
+	deadline := time.Now().Add(timeout)
+	for {
+		j.RLock()
+		busy := false
+		for _, qu := range j.QueueMap {
+			if qu.Run > 0 || (qu.Queue != nil && qu.Queue.HasNext()) {
+				busy = true
+				break
+			}
+		}
+		j.RUnlock()
+		if !busy {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func (j *JobHandler) PutJobToQueue(trigger *transport.TriggerParam) (err error) {

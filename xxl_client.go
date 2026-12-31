@@ -33,6 +33,10 @@ func NewXxlClient(config configx.ClientConfig) *XxlClient {
 	}
 
 	requestHandler = handler.NewRequestProcess(adminServer, &handler.HttpRequestHandler{})
+	// GLUE 开关：默认 true；config 显式传 false 时拒绝非 BEAN 任务（3.5.0 glueenabled）
+	if config.GlueEnabled != nil {
+		requestHandler.GlueEnabled = *config.GlueEnabled
+	}
 	httpServer := executor2.NewHttpServer(requestHandler.RequestProcess)
 	executor.SetServer(httpServer)
 

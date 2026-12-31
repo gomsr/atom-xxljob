@@ -6,9 +6,11 @@ import (
 	"github.com/valyala/fasthttp"
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 
 	"github.com/gomsr/atom-xxljob/admin"
+	"github.com/gomsr/atom-xxljob/constants"
 	"github.com/gomsr/atom-xxljob/transport"
 )
 
@@ -16,6 +18,9 @@ type RequestProcess struct {
 	sync.RWMutex
 
 	adminServer *admin.XxlAdminServer
+
+	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（3.5.0 xxl.job.executor.glueenabled），默认 true
+	GlueEnabled bool
 
 	JobHandler *JobHandler
 
@@ -26,6 +31,7 @@ func NewRequestProcess(adminServer *admin.XxlAdminServer, handler *HttpRequestHa
 	requestHandler := &RequestProcess{
 		adminServer: adminServer,
 		ReqHandler:  handler,
+		GlueEnabled: true,
 	}
 	jobHandler := &JobHandler{
 		QueueMap:     make(map[int32]*JobQueue),
@@ -131,6 +137,13 @@ func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			log.Printf("PushJob. triggerParams: %+v\n", ta)
 			returnt = transport.FailResponse(err.Error())
+			break
+		}
+		// 同步前置校验（对齐 Java ExecutorBizImpl#trigger）：失败直接在 trigger 响应返回
+		// code=500 且不回调，admin 侧记 trigger 失败，可立即重试/故障转移。
+		if msg := r.precheckTrigger(ta); msg != "" {
+			returnt = transport.FailResponse(msg)
+			break
 		}
 		go r.pushJob(ta)
 	default:
@@ -140,6 +153,24 @@ func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 	bytes, _ := json.Marshal(&returnt)
 	ctx.Success("application/json", bytes)
 	return
+}
+
+// precheckTrigger 同步校验触发请求，返回失败信息（空串表示通过）：
+//   - glueEnabled=false 时拒绝所有非 BEAN 任务（3.5.0 安全开关，文案对齐 Java）；
+//   - BEAN 任务的 handler 未注册时直接失败（Java 同步校验，避免"调度成功但执行失败"的错账）。
+//
+// 校验失败时与 Java 一致：仅在 trigger 响应返回 code=500，不发送回调。
+func (r *RequestProcess) precheckTrigger(t *transport.TriggerParam) string {
+	if t == nil {
+		return "invalid request, trigger body empty."
+	}
+	if strings.HasPrefix(t.GlueType, constants.GluePrefix) && !r.GlueEnabled {
+		return "fail, current glue type [" + t.GlueType + "] not supported."
+	}
+	if t.ExecutorHandler != "" && !r.JobHandler.HasJobHandler(t.ExecutorHandler) {
+		return "job handler [" + t.ExecutorHandler + "] not found."
+	}
+	return ""
 }
 
 func (r *RequestProcess) RemoveRegisterExecutor() {

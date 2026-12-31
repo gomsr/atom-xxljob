@@ -35,6 +35,9 @@ type ClientConfig struct {
 	BeatTime time.Duration `mapstructure:"beat-time" json:"beat-time,optional" yaml:"beat-time"`
 	// LogLevel 日志级别
 	LogLevel int `mapstructure:"log-level" json:"log-level,optional" yaml:"log-level"`
+	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 xxl.job.executor.glueenabled，默认 true）。
+	// 关闭后 admin 下发的 GLUE 脚本/Groovy 任务会在 trigger 响应中直接失败，不落执行器。
+	GlueEnabled *bool `mapstructure:"glue-enabled" json:"glue-enabled,optional" yaml:"glue-enabled"`
 }
 
 // WithDefaults 归一化配置并补齐默认值。
@@ -62,6 +65,10 @@ func (c ClientConfig) WithDefaults() ClientConfig {
 	}
 	if c.BeatTime <= 0 {
 		c.BeatTime = DefaultBeatTime
+	}
+	if c.GlueEnabled == nil {
+		enabled := true
+		c.GlueEnabled = &enabled
 	}
 	return c
 }

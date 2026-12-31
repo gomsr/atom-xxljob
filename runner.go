@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	"github.com/gomsr/atom-xxljob/configx"
 	"github.com/gomsr/atom-xxljob/handler"
@@ -50,7 +51,12 @@ func (r *Runner) Start() {
 	}()
 }
 
+// elegantShutdownWait 优雅停机时等待运行中任务的最长时间，
+// 对齐 Java 3.3.2+ 的 ELEGANT_SHUTDOWN_WAITING_SECONDS。
+const elegantShutdownWait = 5 * time.Second
+
 // Stop 反注册并向 admin 移除执行器（进程退出时调用），可重复调用。
+// 停机前先等待运行中/排队的任务完成（最多 5s），避免发布时掐断任务产生假失败。
 func (r *Runner) Stop() {
 	if r == nil || r.client == nil {
 		return
@@ -61,6 +67,9 @@ func (r *Runner) Stop() {
 				log.Printf("[xxl-job] executor stop error: %v", rec)
 			}
 		}()
+		if !r.client.requestHandler.JobHandler.WaitIdle(elegantShutdownWait) {
+			log.Printf("[xxl-job] executor stop: some jobs still running after %s, force stopping", elegantShutdownWait)
+		}
 		r.client.ExitApplication()
 		_ = r.client.Close()
 	})
