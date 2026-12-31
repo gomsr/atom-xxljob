@@ -71,6 +71,7 @@ func HelloWorld(ctx context.Context) error {
 | `beat-time` | 向 admin 心跳续约间隔，必须小于 30s（admin 心跳超时 30s） | `10s` |
 | `log-level` | 日志级别 | — |
 | `glue-enabled` | 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 `xxl.job.executor.glueenabled`）；关闭后 GLUE 任务在 trigger 阶段直接失败，安全场景建议关闭 | `true` |
+| `log-retention-days` | 执行器本地日志保留天数（对应 3.5.0 `xxl.job.executor.log-retention-days`）；小于 3 不清理；留空使用默认值，显式配置 `0` 或负数可关闭清理 | `30` |
 
 配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载（配合 `conf.UseEnv()` 支持 `${ENV}` 展开）。
 
@@ -78,7 +79,7 @@ func HelloWorld(ctx context.Context) error {
 
 任务 handler 有两种注册方式：
 
-- **直接注册**：`runner.RegisterJob(name, handler)`，handler 签名固定为 `func(ctx context.Context) error`（`handler.JobHandlerFunc`）；
+- **直接注册**：`runner.RegisterJob(name, handler)`，handler 签名固定为 `func(ctx context.Context) error`（`handler.JobHandlerFunc`）；需要 init/destroy 钩子时用 `runner.RegisterJobWithLifecycle(name, handler, init, destroy)`（在 job goroutine 起停时各调一次，钩子 panic 不会崩溃进程）；
 - **WrapJob 包装**：业务函数不需要 ctx 时，用 `xxl.WrapJob("任务名", func() error) error` 包装普通函数，统一记录执行器日志并把 error 回传 admin：
 
 ```go
@@ -94,7 +95,21 @@ handler 的行为约定：
 
 - 返回 `nil`：本次调度成功，admin 记录执行成功；
 - 返回 `error`：本次调度失败，admin 标记失败，配合任务配置的失败重试次数和告警邮件生效；
-- 任务参数（admin 任务配置里的 ExecutorParams）通过 `ctx` 传入，`logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看。
+- 任务超时（任务配置了 `executorTimeout`）：到点取消 `ctx` 并上报 `502`（admin 显示「失败(超时)」），业务需监听 `ctx.Done()` 才会及时退出；
+- 任务参数（admin 任务配置里的 ExecutorParams）：`xxl.GetJobParam(ctx)` 取原始字符串（对齐 `XxlJobHelper.getJobParam`），`k=v` 形式仍可用 `xxl.GetParam(ctx, "key")` 按 key 取；
+- 执行结果：除返回 `error` 外，也可在 handler 内调用 `xxl.HandleSuccess(ctx, msg)` / `xxl.HandleFail(ctx, msg)` / `xxl.HandleTimeout(ctx, msg)` / `xxl.HandleResult(ctx, code, msg)` 自定义 `handleCode/handleMsg`；`xxl.GetJobId/GetLogId/GetLogDateTime/GetLogFileName` 对齐 `XxlJobHelper` 的上下文方法；
+- `logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看，日志目录按调度时间划分（跨零点任务仍写入调度当天目录）。
+
+```go
+func MyJob(ctx context.Context) error {
+	logger.Info(ctx, fmt.Sprintf("jobId=%d logId=%d", xxl.GetJobId(ctx), xxl.GetLogId(ctx)))
+	if err := validate(xxl.GetJobParam(ctx)); err != nil {
+		xxl.HandleFail(ctx, "业务校验未通过: "+err.Error()) // handleCode=500, 自定义 handleMsg
+		return nil
+	}
+	return nil
+}
+```
 
 除了 `NewRunner(configx.ClientConfig{...})`，也支持函数式 Options：
 
@@ -106,6 +121,7 @@ client := xxl.NewXxlClientOps(
 	configx.WithAccessToken("default_token"),
 	configx.WithAdminTimeout(5 * time.Second),
 	configx.WithBeatTime(10 * time.Second),
+	configx.WithLogRetentionDays(30),
 )
 defer func() {
 	client.ExitApplication()
@@ -121,7 +137,21 @@ if err := client.Run(); err != nil { // Run 阻塞运行
 
 - 返回 `nil`：本次调度成功，admin 记录执行成功；
 - 返回 `error`：本次调度失败，admin 标记失败，配合任务配置的失败重试次数和告警邮件生效；
-- 任务参数（admin 任务配置里的 ExecutorParams）通过 `ctx` 传入，`logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看。
+- 任务参数通过 `xxl.GetJobParam(ctx)`（原始字符串）或 `xxl.GetParam(ctx, key)`（`k=v` 形式）读取，`logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看。
+
+### 生命周期钩子与分片
+
+`RegisterJobWithLifecycle` 的 init/destroy 在 job goroutine 起停时各调一次；BEAN 任务通过 `xxl.GetSharding(ctx)` 获取分片序号与总数：
+
+```go
+runner.RegisterJobWithLifecycle("shardingJobHandler", func(ctx context.Context) error {
+	idx, total := xxl.GetSharding(ctx)
+	logger.Info(ctx, fmt.Sprintf("shard %d/%d", idx, total))
+	return nil
+}, func() { /* job 线程启动 */ }, func() { /* job 线程停止 */ })
+```
+
+任务取消（`/kill`、COVER_EARLY 或停机）会取消 `ctx` 并上报失败回调，BEAN 任务需监听 `ctx.Done()` 才能及时退出。
 
 ## admin 控制台侧配置
 
@@ -134,4 +164,6 @@ if err := client.Run(); err != nil { // Run 阻塞运行
 - **网络连通性**：调度链路是 admin → 执行器的 `POST http://<执行器IP>:9998/trigger`（3.5.0，原 `/run` 已改名），所以 admin 必须能直接访问执行器容器/主机的 `port`。Docker 部署时两者要在同一网络，且注意容器重建后 IP 变化、注册表残留旧地址的问题。
 - **注册 IP**：执行器按网卡遍历取第一个非 loopback IPv4 注册，多网卡/多容器网络的部署要确保 admin 路由可达该 IP。
 - **心跳**：`beat-time` 必须小于 admin 的 30s 心跳超时，否则执行器会被判下线。
-- **优雅退出**：进程退出前务必调用 `Stop()`（或 `ExitApplication()`），否则 admin 上会残留注册信息直到心跳过期。
+- **优雅退出**：进程退出前务必调用 `Stop()`（或 `ExitApplication()`），否则 admin 上会残留注册信息直到心跳过期；`Stop()` 会先等待运行中/排队任务最多 5s，再取消未完成任务、flush 回调队列并反注册。
+- **失败回调落盘**：回调上报失败时写入 `/data/applogs/xxl-job/jobhandler/callbacklogs/`，每 30s 重试；目录权限不足会导致回调丢失。
+- **与 Java 3.5.0 的行为差异**：见 [doc/api/README.md](doc/api/README.md)。

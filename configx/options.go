@@ -13,6 +13,8 @@ func NewClientOptions(opts ...Option) ClientConfig {
 		Timeout:     DefaultTimeout,
 		BeatTime:    DefaultBeatTime,
 	}
+	retention := DefaultLogRetentionDays
+	options.LogRetentionDays = &retention
 	for _, o := range opts {
 		o(&options)
 	}
@@ -71,5 +73,12 @@ func WithLogLevel(level int) Option {
 func WithGlueEnabled(enabled bool) Option {
 	return func(o *ClientConfig) {
 		o.GlueEnabled = &enabled
+	}
+}
+
+// WithLogRetentionDays 执行器本地日志保留天数（小于 3 不清理，传 0 可关闭）
+func WithLogRetentionDays(days int) Option {
+	return func(o *ClientConfig) {
+		o.LogRetentionDays = &days
 	}
 }

@@ -33,12 +33,12 @@
 ```
 cron 到点
 ① (FAILOVER/忙碌转移时) admin → /idleBeat     选一台空闲执行器
-② admin → /trigger           下发任务（携带 logId/logDateTime）
-③ executor 入队异步执行，业务日志写本地 {logPath}/yyyy-MM-dd/{logId}.log
-④ executor → /api/callback   上报 handleCode 200/500
+② admin → /trigger           下发任务（携带 logId/logDateTime）；executor 同步校验 glue/handler、阻塞策略、logId 去重后入队
+③ executor 异步执行，业务日志写本地 {logPath}/yyyy-MM-dd/{logId}.log
+④ executor → /api/callback   经批量队列（50 条/批、200ms）上报 handleCode 200/500；失败落盘 callbacklogs/ 每 30s 重试
 ⑤ (控制台查看执行日志) admin → /log           按行号增量拉取
-⑥ executor → /api/registry   每 30s 心跳保活（90s 无心跳判定死亡并清理）
-⑦ executor 优雅停机 → /api/registryRemove
+⑥ executor → /api/registry   心跳保活（Go 默认 10s，Java 默认 30s；90s 无心跳判定死亡并清理）
+⑦ executor 优雅停机 → 取消任务并上报失败回调 → flush 回调队列 → /api/registryRemove
 ```
 
 ## 升级 3.5.0 时的对照检查清单
@@ -52,12 +52,15 @@ cron 到点
 5. **双 header 鉴权**：所有 `/api/*` 和 executor 服务端接口都要求 `XXL-JOB-APPNAME`，token 从全局唯一改为按执行器分组（`xxl_job_group.access_token`）；
 6. admin/executor **必须同版本配套升级**：任一侧停留 2.4.x 都会因路径、body 结构、header 校验不匹配而 401/404。
 
-## 与 Java 版的行为差异（升级排查参考，2026-12-31 核对）
+## 与 Java 3.5.0 未对齐的行为（2026-12-31 核对）
 
-协议层（报文、路由、鉴权、DTO）已与 Java 3.5.0 对齐，以下仅记录**运行时行为与 Java 不一致**的点，排查问题时先对照这里，避免误判为 bug：
+以下为当前仍与 Java 3.5.0 不一致的点，排查问题时对照：
 
-- **阻塞策略判断是异步的**：Java 在 `/trigger` 内同步判断 DISCARD_LATER/COVER_EARLY 并立即返回 500；Go 版只同步校验 GLUE 开关和 BEAN handler 是否注册，阻塞策略在入队消费侧判断，失败经回调上报（admin 侧表现为 trigger_code=200 + handle_code=500）；
-- **`executorTimeout` 是协作式取消**：BEAN 任务到点触发 `context` cancel，业务函数需监听 ctx 才会退出——Go 无法强杀 goroutine，不感知 ctx 的阻塞任务不会被中断（脚本任务除外，`CommandContext` 会直接 kill 进程）；
-- **停机等待是轮询实现**：`Runner.Stop()` 停机前等待运行中/排队任务完成最多 5s（对齐 Java 语义），实现为轮询而非事件通知，最长增加 5s 停机耗时；
-- **部分文案为中文**：阻塞策略/脚本错误的错误消息（如 `job正在执行，丢弃本地调度`），仅展示差异，协议字段不受影响。
+- **`executorTimeout` 是协作式取消**：BEAN 任务到点触发 `context` cancel（超时回调固定上报 `502` + `job execute timeout `，与 Java 一致），但 Go 无法强杀 goroutine，不感知 ctx 的阻塞任务不会被中断（脚本任务除外，`CommandContext` 会直接 kill 进程）；
+- **不支持 GLUE_GROOVY**：Java 内置 Groovy 动态编译，Go 仅支持 SHELL/PYTHON/PHP/NODEJS/POWERSHELL 五种脚本；另 Java 3.5.0 支持 `GLUE_PYTHON2`（`python`），PowerShell 命令为 `pwsh` 而 Go 用 `powershell`；
+- **停机等待是轮询实现**：`Runner.Stop()` 停机前等待运行中/排队任务完成最多 5s，实现为轮询而非事件通知，最长增加 5s 停机耗时；
+- **`JobQueue` 空闲即销毁**：Java `JobThread` 空闲约 90s（30 次 × 3s）才移除；Go 队列一空即退出 goroutine 并调用 `Destroy()`，高频短任务会反复触发 init/destroy 钩子；
+- **`CheckBlockStrategy` 与 `PutJobToQueue` 间存在并发窗口**：两次分别加锁，并发 COVER_EARLY 时可能出现旧 goroutine 取消新 `Run` 的竞态；Java 通过替换整个 `JobThread` 对象避免；
+- **部分文案与截断细节**：如 `暂不支持glue_groovy脚本`；glueEnabled 拒绝文案用 `GLUE_SHELL` 而非 Java 的 `GLUE(Shell)`；回调失败写入 joblog 的文案为 `job callback fail.`（Java 会带上 admin 返回内容）；`handleMsg` 截断按 rune 计数（Java 按 UTF-16 字符数，emoji 等场景略有差异）；仅展示差异，协议字段不受影响；
+- **HTTP 服务端限额**：Go fasthttp 设 `ReadTimeout/WriteTimeout=3s`、默认请求体 4MB；Java 为 5MB 聚合、连接空闲 90s 关闭，超长 GLUE 源码或大日志拉取在 Go 侧可能超时/超限。
 

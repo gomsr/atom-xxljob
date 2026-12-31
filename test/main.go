@@ -54,7 +54,7 @@ func main() {
 	// 统一记录执行器日志并把 error 回传给 admin 作为本次调度结果。
 	runner.RegisterJob(HandlerBizJob, xxl.WrapJob("示例：业务函数", BizJob))
 
-	// 非阻塞启动，注册成功后向 admin 心跳续约，等待调度
+	// 非阻塞启动，向 admin 注册并持续心跳续约（首次注册失败不退出，由心跳重试），等待调度
 	runner.Start()
 	defer runner.Stop()
 

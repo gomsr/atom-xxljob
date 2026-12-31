@@ -16,6 +16,8 @@ const (
 	DefaultTimeout = 5 * time.Second
 	// DefaultBeatTime 默认向 admin 心跳续约间隔
 	DefaultBeatTime = 10 * time.Second
+	// DefaultLogRetentionDays 默认执行器本地日志保留天数
+	DefaultLogRetentionDays = 30
 )
 
 // ClientConfig 是 xxl-job 执行器配置，既用于 NewXxlClient/NewXxlClientOps，
@@ -38,6 +40,9 @@ type ClientConfig struct {
 	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 xxl.job.executor.glueenabled，默认 true）。
 	// 关闭后 admin 下发的 GLUE 脚本/Groovy 任务会在 trigger 响应中直接失败，不落执行器。
 	GlueEnabled *bool `mapstructure:"glue-enabled" json:"glue-enabled,optional" yaml:"glue-enabled"`
+	// LogRetentionDays 执行器本地日志保留天数（对应 3.5.0 xxl.job.executor.log-retention-days，小于 3 不清理）。
+	// nil 时使用默认值 30；显式配置 0 或负数可关闭清理。
+	LogRetentionDays *int `mapstructure:"log-retention-days" json:"log-retention-days,optional" yaml:"log-retention-days"`
 }
 
 // WithDefaults 归一化配置并补齐默认值。
@@ -69,6 +74,10 @@ func (c ClientConfig) WithDefaults() ClientConfig {
 	if c.GlueEnabled == nil {
 		enabled := true
 		c.GlueEnabled = &enabled
+	}
+	if c.LogRetentionDays == nil {
+		days := DefaultLogRetentionDays
+		c.LogRetentionDays = &days
 	}
 	return c
 }

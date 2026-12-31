@@ -3,11 +3,12 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
-	"github.com/valyala/fasthttp"
+	"errors"
 	"log"
-	"net/http"
 	"strings"
 	"sync"
+
+	"github.com/valyala/fasthttp"
 
 	"github.com/gomsr/atom-xxljob/admin"
 	"github.com/gomsr/atom-xxljob/constants"
@@ -34,8 +35,9 @@ func NewRequestProcess(adminServer *admin.XxlAdminServer, handler *HttpRequestHa
 		GlueEnabled: true,
 	}
 	jobHandler := &JobHandler{
-		QueueMap:     make(map[int32]*JobQueue),
-		CallbackFunc: requestHandler.jobRunCallback,
+		QueueMap:           make(map[int32]*JobQueue),
+		CallbackFunc:       requestHandler.jobRunCallback,
+		CancelCallbackFunc: adminServer.CallbackAdmin,
 	}
 	requestHandler.JobHandler = jobHandler
 	return requestHandler
@@ -45,38 +47,26 @@ func (r *RequestProcess) RegisterJob(jobName string, function JobHandlerFunc) {
 	r.JobHandler.RegisterJob(jobName, function)
 }
 
-func (r *RequestProcess) pushJob(trigger *transport.TriggerParam) {
-	err := r.JobHandler.PutJobToQueue(trigger)
-	if err != nil {
-		log.Printf("PutJobToQueue err. jobId:%d,err:%v\n", trigger.JobId, err)
-
-		callback := &transport.HandleCallbackParam{
-			LogId:       trigger.LogId,
-			LogDateTime: trigger.LogDateTime,
-			Code:        http.StatusInternalServerError,
-			Msg:         err.Error(),
-		}
-		if ne, ok := err.(interface{ Temporary() bool }); ok && ne.Temporary() {
-			callback.Code = http.StatusOK
-		}
-
-		r.adminServer.CallbackAdmin([]*transport.HandleCallbackParam{callback})
-	}
+// RegisterJobWithLifecycle registers a BEAN handler with init/destroy hooks.
+func (r *RequestProcess) RegisterJobWithLifecycle(jobName string, function JobHandlerFunc, init, destroy func()) {
+	r.JobHandler.RegisterJobWithLifecycle(jobName, function, init, destroy)
 }
 
 func (r *RequestProcess) jobRunCallback(logId, logDatetime int64, runErr error) {
 	callback := &transport.HandleCallbackParam{
 		LogId:       logId,
 		LogDateTime: logDatetime,
-		Code:        http.StatusOK,
+		Code:        200,
 		Msg:         "Success",
 	}
 	if runErr != nil {
-		if ne, ok := runErr.(interface{ Temporary() bool }); !ok || !ne.Temporary() {
-			callback.Code = http.StatusInternalServerError
-			callback.Msg = runErr.Error()
-		} else {
-			callback.Msg = runErr.Error()
+		callback.Code = 500
+		callback.Msg = truncateHandleMsg(runErr.Error())
+		// JobError 携带业务/超时写入的 handleCode/handleMsg（含 200 自定义文案、502 超时）
+		var jobErr *JobError
+		if errors.As(runErr, &jobErr) {
+			callback.Code = jobErr.Code
+			callback.Msg = truncateHandleMsg(jobErr.Msg)
 		}
 	}
 	r.adminServer.CallbackAdmin([]*transport.HandleCallbackParam{callback})
@@ -113,10 +103,8 @@ func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 		jobId, err := r.ReqHandler.IdleBeat(ctx.Request.Body())
 		if err != nil {
 			returnt = transport.FailResponse(err.Error())
-		} else {
-			if r.JobHandler.HasRunning(jobId) {
-				returnt = transport.FailResponse("job thread is running or has trigger queue.")
-			}
+		} else if r.JobHandler.HasRunning(jobId) {
+			returnt = transport.FailResponse("job thread is running or has trigger queue.")
 		}
 	case "/log":
 		l, err := r.ReqHandler.Log(ctx.Request.Body())
@@ -130,7 +118,7 @@ func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 		if err != nil {
 			returnt = transport.FailResponse(err.Error())
 		} else {
-			r.JobHandler.cancelJob(jobId)
+			r.JobHandler.cancelJob(jobId, "scheduling center kill job.")
 		}
 	case "/trigger":
 		ta, err := r.ReqHandler.Run(ctx.Request.Body())
@@ -139,27 +127,31 @@ func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
 			returnt = transport.FailResponse(err.Error())
 			break
 		}
-		// 同步前置校验（对齐 Java ExecutorBizImpl#trigger）：失败直接在 trigger 响应返回
-		// code=500 且不回调，admin 侧记 trigger 失败，可立即重试/故障转移。
+		// 同步前置校验 + 阻塞策略 + 入队（对齐 Java ExecutorBizImpl#trigger）：
+		// 失败直接在 trigger 响应返回 code=500 且不回调，admin 侧记 trigger 失败。
 		if msg := r.precheckTrigger(ta); msg != "" {
 			returnt = transport.FailResponse(msg)
 			break
 		}
-		go r.pushJob(ta)
+		if msg := r.JobHandler.CheckBlockStrategy(ta); msg != "" {
+			returnt = transport.FailResponse(msg)
+			break
+		}
+		if err := r.JobHandler.PutJobToQueue(ta); err != nil {
+			log.Printf("PutJobToQueue err. jobId:%d,err:%v\n", ta.JobId, err)
+			returnt = transport.FailResponse(err.Error())
+		}
 	default:
 		returnt = transport.FailResponse("invalid request, uri-mapping(" + path + ") not found.")
 	}
 
 	bytes, _ := json.Marshal(&returnt)
 	ctx.Success("application/json", bytes)
-	return
 }
 
 // precheckTrigger 同步校验触发请求，返回失败信息（空串表示通过）：
 //   - glueEnabled=false 时拒绝所有非 BEAN 任务（3.5.0 安全开关，文案对齐 Java）；
 //   - BEAN 任务的 handler 未注册时直接失败（Java 同步校验，避免"调度成功但执行失败"的错账）。
-//
-// 校验失败时与 Java 一致：仅在 trigger 响应返回 code=500，不发送回调。
 func (r *RequestProcess) precheckTrigger(t *transport.TriggerParam) string {
 	if t == nil {
 		return "invalid request, trigger body empty."
@@ -174,11 +166,15 @@ func (r *RequestProcess) precheckTrigger(t *transport.TriggerParam) string {
 }
 
 func (r *RequestProcess) RemoveRegisterExecutor() {
+	// Kill jobs first so their callbacks are flushed by StopCallback,
+	// mirroring Java XxlJobExecutor#destroy.
 	r.JobHandler.clearJob()
+	r.adminServer.StopCallback()
 	r.adminServer.RemoveRegisterExecutor()
 }
 
 func (r *RequestProcess) RegisterExecutor() {
+	r.adminServer.StartCallback()
 	r.adminServer.RegisterExecutor()
 	go r.adminServer.AutoRegisterJobGroup()
 }

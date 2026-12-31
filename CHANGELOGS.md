@@ -1,4 +1,58 @@
-# 协议升级（unreleased）
+# Unreleased
+
+本轮改动针对首次注册失败导致执行器退出，以及运行期可靠性补齐（协议层不变，与 atom-xxljob-admin 3.5.0 配套）：
+
+- **注册容错与错误可见性**（`admin/xxl_admin.go`）
+  - `RegisterExecutor()` 首次注册失败不再 `panic`，只打印 `[xxl-job] initial register executor failed, will retry by heartbeat`，由 `AutoRegisterJobGroup()` 心跳持续重试
+  - 抽出 `isSuccessResp()` 统一注册/反注册/回调的响应判定，打印 `addr`/`err`/`resp`，移除 `resMap["code"].(float64)` 裸类型断言
+- **回调批量队列与失败落盘重试**（新增 `admin/callback.go`，`constants/constants.go`，`handler/request_process.go`）
+  - `StartCallback()`/`StopCallback()`/`CallbackAdmin()`：单消费者、批量 50 条、200ms flush；队列满（1024）时退化为同步发送
+  - 回调失败按内容 md5 落盘 `xxl-job-callback-{md5}.log` 到 `callbacklogs/` 目录，每 30s 重试；停机时 drain 队列并 flush 后再退出
+  - `/kill`、COVER_EARLY 与停机清理时，给当前运行任务上报 `500` + `<reason> [job running, killed]`，给积压未执行任务上报 `500` + `<reason> [job not executed, in the job queue, killed.]`
+  - 停机顺序调整为「先取消任务并上报失败回调 → flush 回调队列 → 反注册」
+- **`/trigger` 同步阻塞策略与去重**（`handler/job_handler.go`，`handler/request_process.go`）
+  - 新增 `CheckBlockStrategy()`：在 `/trigger` 内同步判断 DISCARD_LATER（直接返回 500）和 COVER_EARLY（取消旧队列后入新队列）
+  - `/trigger` 由异步 `go pushJob` 改为同步入队，失败直接在 trigger 响应返回；同一 `logId` 重复触发返回 `500` `repeat trigger job, logId:<id>`
+- **队列与并发安全**（`queue/queue.go`，`handler/job_handler.go`）
+  - 修复 `Queue.Clear()` 局部赋值导致的空操作；`Poll()` 加锁、`Put()` 容量检查移入锁内；新增 `Drain()` FIFO 取出全部积压项
+  - `JobHandler` 用 `RWMutex` 保护 `jobMap`/`QueueMap`；`JobQueue` 增加 `Gen` 代际号防止旧 goroutine 清掉新 `Run`；`CurrentCancelFunc` 与回调上报加互斥/CAS 保护，避免重复回调
+- **BEAN 生命周期钩子与分片参数**（`handler/execute_handler.go`，`handler/job_handler.go`，`handler/request_process.go`）
+  - 新增 `LifecycleHandler` 接口和 `RegisterJobWithLifecycle(name, handler, init, destroy)`，init/destroy 带 panic 恢复并保证 `StopJob()` 一定执行
+  - `BeanHandler.ParseJob` 补齐 `ShardIdx/ShardTotal`（来自 `BroadcastIndex/BroadcastTotal`），使 `xxl.GetSharding(ctx)` 对 BEAN 任务生效
+- **日志读取、清理与错误文案**（`logger/logger.go`，`configx/config.go`，`configx/options.go`，`xxl_client.go`，`handler/request_handler.go`，`constants/constants.go`）
+  - `ReadLog` 修复末行无换行时丢最后一行；`IsEnd` 固定为 `false`
+  - `LogRetentionDays` 改为 `*int`：留空默认 30，显式填 `0`/负数可关闭清理；新增 `WithLogRetentionDays` + `logger.StartLogClean()`，`Run()` 启动、`Close()` 停止每日过期日志目录清理
+  - `handleMsg` 超长截断到 50000（按 rune）+ `...`
+- **执行结果与上下文对齐**（`helper.go` 新增，`handler/error.go`，`handler/execute_handler.go`，`handler/request_process.go`，`logger/logger.go`，`handler/job_handler.go`）
+  - 日志目录改按调度时间 `logDateTime` 划分，跨零点任务仍写入调度当天目录（对齐 Java `XxlJobFileAppender.makeLogFileName`）
+  - `executorTimeout` 超时统一上报 `502` + `job execute timeout `（Bean 与脚本均生效）；业务可通过 `xxl.HandleSuccess/HandleFail/HandleTimeout/HandleResult` 设置 `handleCode/handleMsg`
+  - 根包新增 `xxl.GetJobParam/GetJobId/GetLogId/GetLogDateTime/GetLogFileName/GetShardIndex/GetShardTotal`，保留原始 `ExecutorParams`（不再只支持 `k=v` 形式）
+  - 修复脚本日志文件打开失败时 `f.Close()` 空指针 panic
+- **其余小范围对齐**（`handler/job_handler.go`，`handler/execute_handler.go`，`logger/logger.go`，`handler/request_handler.go`，`admin/callback.go`，`admin/xxl_admin.go`）
+  - `PutJobToQueue` 在 GLUE 类型变化、`glueUpdatetime` 变化或 BEAN handler 变更时取消旧队列并重建（Java `ExecutorBizImpl#trigger` 语义），修复同 jobId 切换脚本类型仍用旧解释器执行的问题
+  - 脚本文件写入加 `O_TRUNC`，新建时清理该 jobId 的旧脚本文件（对齐 `ScriptJobHandler`）
+  - `ReadLog` 文件不存在返回 `readLog fail, logFile not exists` + `isEnd=true`；`handleMsg` 截断改为按 rune
+  - 日志清理与失败回调重试启动时立即执行一次（对齐 `CyclicThread` 首次立即运行）
+  - `XxlAdminServer.Address` 状态读写加锁，修复心跳/回调/反注册并发 data race
+- **回调与执行日志格式对齐**（`logger/logger.go`，`admin/callback.go`，`handler/execute_handler.go`）
+  - 日志清理（24h）与失败回调重试（30s）改为对齐 interval 时间边界，对齐 Java `CyclicThread(alignTime=true)`
+  - 回调成功/失败后向对应 joblog 追加 `<br>----------- xxl-job job callback finish.` / `job callback fail.`（新增 `logger.AppendLog`，对应 Java `appendCallbackResult`）
+  - 执行日志补齐 `job execute start/end(finish)`、`Param:`、`Result: handleCode=..., handleMsg=...` 行；超时写 `job execute timeout`，panic 记录完整堆栈（`debug.Stack()`）
+  - 脚本任务执行日志目录同样按 `logDateTime` 划分（修正跨零点脚本输出路径）
+- **文档**（`README.md`，`doc/api/README.md`，`test/main.go`）
+
+## 与 Java 3.5.0 仍未对齐的行为
+
+详见 [doc/api/README.md](doc/api/README.md)，摘要：
+
+- `executorTimeout` 为协作式取消，Go 无法强杀不监听 ctx 的 BEAN goroutine；不支持 `GLUE_GROOVY`（仅 5 种脚本，缺 `GLUE_PYTHON2`，PowerShell 命令为 `powershell` 而非 `pwsh`）
+- `JobQueue` 空闲即销毁，init/destroy 在高频短任务下反复触发；且未做空闲 90s 保活
+- `CheckBlockStrategy` 与 `PutJobToQueue` 间存在并发窗口；HTTP 服务端 3s 读写超时、4MB 请求体
+- 部分错误文案与 Java 不同（如中文提示、glueEnabled 文案用 `GLUE_SHELL` 而非 `GLUE(Shell)`）；回调失败写 joblog 的文案不带 admin 返回内容；`handleMsg` 截断按 rune（Java 按 UTF-16 字符数）
+
+> 本次改动尚未提交/打 tag。
+
+# 协议升级到 3.5.0（v0.350.1 ~ v0.350.2，已发布）
 
 + **协议升级到 xxl-job 3.5.0（破坏性变更，需与 atom-xxljob-admin 3.5.0 配套使用）**：
   + 执行器服务端端点 `/run` → `/trigger`，并新增 `/beat` 显式分支
@@ -6,6 +60,7 @@
   + 响应信封 `ReturnT{code,msg,content}` → `Response{code,msg,data}`（成功 msg="Success"）
   + 回调请求体改为 `{callbackList:[...]}` 包装；`logDateTim` → `logDateTime`（回调/日志/触发全链路统一）
   + `LogData.isEnd` 字段名确认为 `isEnd`
+  + `v0.350.2` 修正 admin 地址必须带 `/xxl-job-admin` 上下文路径的示例与 OpenAPI 文档
 
 # v0.0.1
 + 兼容xxl-job 2.4.0

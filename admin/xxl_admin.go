@@ -16,6 +16,12 @@ type XxlAdminServer struct {
 	Registry    *transport.RegistryParam
 	BeatTime    time.Duration
 	executor    *executor.Executor
+
+	callbackCh       chan *transport.HandleCallbackParam
+	callbackStop     chan struct{}
+	callbackWg       sync.WaitGroup
+	callbackOnce     sync.Once
+	stopCallbackOnce sync.Once
 }
 
 const (
@@ -24,8 +30,22 @@ const (
 )
 
 type Address struct {
-	Valid       int
-	RequestTime int64
+	mu          sync.Mutex
+	valid       int
+	requestTime int64
+}
+
+func (a *Address) state() (valid int, requestTime int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.valid, a.requestTime
+}
+
+func (a *Address) set(valid int, requestTime int64) {
+	a.mu.Lock()
+	a.valid = valid
+	a.requestTime = requestTime
+	a.mu.Unlock()
 }
 
 func NewAdminServer(addresses []string, timeout, beatTime time.Duration, executor *executor.Executor) *XxlAdminServer {
@@ -46,8 +66,7 @@ func NewAdminServer(addresses []string, timeout, beatTime time.Duration, executo
 
 	for _, add := range addresses {
 		address := &Address{
-			Valid:       0,
-			RequestTime: time.Now().Unix(),
+			requestTime: time.Now().Unix(),
 		}
 		s.Addresses.Store(add, address)
 	}
@@ -67,9 +86,10 @@ func (s *XxlAdminServer) RegisterExecutor() {
 	}
 	s.Registry = param
 
-	hasValid := s.requestAdminApi(s.registerExe, s.Registry)
-	if !hasValid {
-		panic("register executor failed, please check xxl admin address or accessToken")
+	// Initial registration failure must not kill the executor: admin may still be
+	// starting up or temporarily unreachable. AutoRegisterJobGroup keeps retrying.
+	if !s.requestAdminApi(s.registerExe, s.Registry) {
+		log.Print("[xxl-job] initial register executor failed, will retry by heartbeat")
 	}
 }
 
@@ -92,13 +112,6 @@ func (s *XxlAdminServer) RemoveRegisterExecutor() {
 	s.requestAdminApi(s.removerRegister, s.Registry)
 }
 
-func (s *XxlAdminServer) CallbackAdmin(callbackParam []*transport.HandleCallbackParam) {
-	res := s.requestAdminApi(s.apiCallback, callbackParam)
-	if !res {
-		log.Print("job callback failed")
-	}
-}
-
 // 使用有效地址请求，没有有效地址遍历调用
 func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, param interface{}) bool {
 	reqTime := time.Now().Unix()
@@ -106,17 +119,18 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 	s.Addresses.Range(func(key, value interface{}) bool {
 		k := key.(string)
 		v := value.(*Address)
-		if v.Valid == 0 || v.Valid == 1 { //admin地址没有请求过或者有效时直接使用该地址
+		valid, lastReq := v.state()
+		if valid == 0 || valid == 1 { //admin地址没有请求过或者有效时直接使用该地址
 			reqSuccess = op(k, param)
 			if reqSuccess {
-				if v.Valid == 0 {
+				if valid == 0 {
 					s.setAddressValid(k, 1)
 				}
 				return false
 			} else {
 				s.setAddressValid(k, -1)
 			}
-		} else if reqTime-v.RequestTime > requestTime { //地址无效且上次请求时间少于10秒内暂时跳过
+		} else if reqTime-lastReq > requestTime { //地址无效且上次请求时间少于10秒内暂时跳过
 			reqSuccess = op(k, param)
 			if reqSuccess {
 				s.setAddressValid(k, 1)
@@ -134,7 +148,7 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 			v := value.(*Address)
 			reqSuccess = op(k, param)
 			if reqSuccess {
-				if v.Valid == 0 || v.Valid == -1 {
+				if valid, _ := v.state(); valid == 0 || valid == -1 {
 					s.setAddressValid(k, 1)
 				}
 				return false
@@ -147,39 +161,38 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 	return reqSuccess
 }
 
-func (s *XxlAdminServer) registerExe(address string, param interface{}) bool {
-	resMap, err := RegisterJobExecutor(address, s.AccessToken, s.Appname(), param.(*transport.RegistryParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
+func isSuccessResp(address string, resMap map[string]interface{}, err error) bool {
+	if err != nil {
+		log.Printf("[xxl-job] admin request failed, addr=%s err=%v", address, err)
 		return false
 	}
+	code, ok := resMap["code"].(float64)
+	if !ok || code != http.StatusOK {
+		log.Printf("[xxl-job] admin request returned error, addr=%s resp=%v", address, resMap)
+		return false
+	}
+	return true
+}
+
+func (s *XxlAdminServer) registerExe(address string, param interface{}) bool {
+	resMap, err := RegisterJobExecutor(address, s.AccessToken, s.Appname(), param.(*transport.RegistryParam), s.Timeout)
+	return isSuccessResp(address, resMap, err)
 }
 
 func (s *XxlAdminServer) removerRegister(address string, param interface{}) bool {
 	resMap, err := RemoveJobExecutor(address, s.AccessToken, s.Appname(), param.(*transport.RegistryParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
-		return false
-	}
+	return isSuccessResp(address, resMap, err)
 }
 
 func (s *XxlAdminServer) apiCallback(address string, param interface{}) bool {
 	resMap, err := ApiCallback(address, s.AccessToken, s.Appname(), param.([]*transport.HandleCallbackParam), s.Timeout)
-	if err == nil && resMap["code"].(float64) == http.StatusOK {
-		return true
-	} else {
-		return false
-	}
+	return isSuccessResp(address, resMap, err)
 }
 
 func (s *XxlAdminServer) setAddressValid(address string, flag int) {
 	add, ok := s.Addresses.Load(address)
 	if ok {
-		address := add.(*Address)
-		address.Valid = flag
-		address.RequestTime = time.Now().Unix()
+		add.(*Address).set(flag, time.Now().Unix())
 	}
 }
 

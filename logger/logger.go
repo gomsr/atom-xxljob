@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/gomsr/atom-xxljob/constants"
-	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -57,7 +57,13 @@ func Info(ctx context.Context, args ...interface{}) {
 				buffer.WriteString("\r\n")
 
 				logId := logid.(int64)
-				writeLog(GetLogPath(nowTime), fmt.Sprintf("%d", logId)+".log", buffer.String())
+				// 日志目录按调度时间（logDateTime）划分，跨零点执行的任务
+				// 仍写入调度当天目录，对齐 Java XxlJobFileAppender.makeLogFileName。
+				logTime := nowTime
+				if dt, ok := jobParamMap["logDateTime"].(int64); ok && dt > 0 {
+					logTime = time.Unix(dt/1000, 0)
+				}
+				writeLog(GetLogPath(logTime), fmt.Sprintf("%d", logId)+".log", buffer.String())
 			}
 		}
 	}
@@ -72,7 +78,10 @@ func InitLogPath() error {
 	if err != nil && os.IsNotExist(err) {
 		err = os.MkdirAll(constants.BasePath, os.ModePerm)
 	}
-	return err
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(constants.CallbackLogPath, os.ModePerm)
 }
 
 func writeLog(logPath, logFile, log string) error {
@@ -103,27 +112,105 @@ func writeLog(logPath, logFile, log string) error {
 	return nil
 }
 
-func ReadLog(logDateTim, logId int64, fromLineNum int32) (line int32, content string) {
+// ReadLog reads lines from [fromLineNum, end] and returns the last line number
+// included in content (0 when no new lines), mirroring Java
+// XxlJobFileAppender#readLog. Missing file returns the Java error message + isEnd=true.
+func ReadLog(logDateTim, logId int64, fromLineNum int32) (toLineNum int32, content string, isEnd bool) {
 	nowtime := time.Unix(logDateTim/1000, 0)
 	fileName := GetLogPath(nowtime) + "/" + fmt.Sprintf("%d", logId) + ".log"
 	file, err := os.Open(fileName)
-	totalLines := int32(1)
+	if err != nil {
+		return 0, "readLog fail, logFile not exists", true
+	}
+	defer file.Close()
+
 	var buffer bytes.Buffer
-	if err == nil {
-		defer file.Close()
-
-		rd := bufio.NewReader(file)
-		for {
-
-			line, err := rd.ReadString('\n')
-			if err != nil || io.EOF == err {
-				break
-			}
-			if totalLines >= fromLineNum {
+	currentLine := int32(0)
+	rd := bufio.NewReader(file)
+	for {
+		line, readErr := rd.ReadString('\n')
+		if line != "" {
+			currentLine++
+			if currentLine >= fromLineNum {
+				toLineNum = currentLine
 				buffer.WriteString(line)
+				if !strings.HasSuffix(line, "\n") {
+					buffer.WriteString("\n")
+				}
 			}
-			totalLines++
+		}
+		if readErr != nil {
+			break
 		}
 	}
-	return totalLines, buffer.String()
+	return toLineNum, buffer.String(), false
+}
+
+// AppendLog 按调度时间目录向指定 logId 的日志文件追加一行，
+// 用于回调上报后补写 joblog（对齐 Java TriggerCallbackThreadHelper#appendCallbackResult）。
+func AppendLog(logDateTime, logId int64, content string) {
+	if logId < 0 {
+		return
+	}
+	nowTime := time.Now()
+	logTime := nowTime
+	if logDateTime > 0 {
+		logTime = time.Unix(logDateTime/1000, 0)
+	}
+	line := nowTime.Format(constants.DateTimeFormat) + "  [xxl-job] " + content + "\r\n"
+	_ = writeLog(GetLogPath(logTime), fmt.Sprintf("%d", logId)+".log", line)
+}
+
+// StartLogClean starts a daily cleanup of expired log directories (mirroring
+// Java JobLogFileCleanThreadHelper). Effective only when retentionDays >= 3.
+// Like CyclicThread, the first cleanup runs immediately at startup, then aligns
+// to interval boundaries. The returned function stops the cleanup goroutine.
+func StartLogClean(retentionDays int) func() {
+	if retentionDays < 3 {
+		return func() {}
+	}
+	stop := make(chan struct{})
+	go func() {
+		for {
+			cleanExpiredLogs(retentionDays)
+			timer := time.NewTimer(untilIntervalBoundary(24 * time.Hour))
+			select {
+			case <-timer.C:
+			case <-stop:
+				timer.Stop()
+				return
+			}
+		}
+	}()
+	return func() { close(stop) }
+}
+
+// untilIntervalBoundary 返回到下一个 interval 时间边界的等待时长，
+// 对齐 Java CyclicThread(alignTime=true) 的 sleep(interval - now%interval)。
+func untilIntervalBoundary(interval time.Duration) time.Duration {
+	ms := interval.Milliseconds()
+	if ms <= 0 {
+		return interval
+	}
+	return time.Duration(ms-time.Now().UnixMilli()%ms) * time.Millisecond
+}
+
+func cleanExpiredLogs(retentionDays int) {
+	entries, err := os.ReadDir(constants.BasePath)
+	if err != nil {
+		return
+	}
+	today := time.Now().Truncate(24 * time.Hour)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		day, err := time.ParseInLocation(constants.DateFormat, e.Name(), time.Local)
+		if err != nil {
+			continue
+		}
+		if today.After(day.AddDate(0, 0, retentionDays)) {
+			_ = os.RemoveAll(filepath.Join(constants.BasePath, e.Name()))
+		}
+	}
 }

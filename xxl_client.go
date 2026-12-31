@@ -2,6 +2,8 @@ package xxl
 
 import (
 	"context"
+	"sync"
+
 	"github.com/gomsr/atom-xxljob/admin"
 	"github.com/gomsr/atom-xxljob/configx"
 	executor2 "github.com/gomsr/atom-xxljob/executor"
@@ -10,11 +12,15 @@ import (
 )
 
 type XxlClient struct {
-	executor       *executor2.Executor
-	requestHandler *handler.RequestProcess
+	executor         *executor2.Executor
+	requestHandler   *handler.RequestProcess
+	logRetentionDays int
+	mu               sync.Mutex
+	stopLogClean     func()
 }
 
 func NewXxlClient(config configx.ClientConfig) *XxlClient {
+	config = config.WithDefaults()
 	executor := executor2.NewExecutor(
 		config.AppName,
 		config.Port,
@@ -41,8 +47,9 @@ func NewXxlClient(config configx.ClientConfig) *XxlClient {
 	executor.SetServer(httpServer)
 
 	return &XxlClient{
-		requestHandler: requestHandler,
-		executor:       executor,
+		requestHandler:   requestHandler,
+		executor:         executor,
+		logRetentionDays: *config.LogRetentionDays,
 	}
 }
 
@@ -89,10 +96,19 @@ func GetSharding(ctx context.Context) (shardingIdx, shardingTotal int32) {
 func (c *XxlClient) Run() error {
 	c.requestHandler.RegisterExecutor()
 	logger.InitLogPath()
+	c.mu.Lock()
+	c.stopLogClean = logger.StartLogClean(c.logRetentionDays)
+	c.mu.Unlock()
 	return c.executor.Run()
 }
 
 func (c *XxlClient) Close() error {
+	c.mu.Lock()
+	if c.stopLogClean != nil {
+		c.stopLogClean()
+		c.stopLogClean = nil
+	}
+	c.mu.Unlock()
 	if err := c.executor.Close(); err != nil {
 		return err
 	}

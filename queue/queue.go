@@ -23,7 +23,7 @@ type Queue struct {
 func NewQueue() *Queue {
 	node := &Node{}
 	return &Queue{
-		Count:    int32(0),
+		Count:    0,
 		Capacity: math.MaxInt32,
 		Head:     node,
 		Last:     node,
@@ -35,13 +35,11 @@ func (q *Queue) Put(item interface{}) error {
 		return errors.New("item can't be nil")
 	}
 
-	getPos := atomic.LoadInt32(&q.Count)
-	if getPos >= q.Capacity {
-		return errors.New("queue size exceeding maximum capacity")
-	}
-
 	q.Lock()
 	defer q.Unlock()
+	if atomic.LoadInt32(&q.Count) >= q.Capacity {
+		return errors.New("queue size exceeding maximum capacity")
+	}
 	node := &Node{Item: item}
 	q.Last.Next = node
 	q.Last = node
@@ -49,21 +47,44 @@ func (q *Queue) Put(item interface{}) error {
 	return nil
 }
 
-//保证单协程执行，不加锁
 func (q *Queue) Poll() (has bool, item interface{}) {
+	q.Lock()
+	defer q.Unlock()
 	node := q.Head.Next
 	if node == nil {
 		return false, nil
 	}
 	res := node.Item
-	node.Item = nil //help GC
+	node.Item = nil // help GC
 	q.Head = node
 	atomic.AddInt32(&q.Count, -1)
 	return true, res
 }
 
+// Clear removes all queued items.
 func (q *Queue) Clear() {
-	q = NewQueue()
+	q.Lock()
+	defer q.Unlock()
+	node := &Node{}
+	q.Head = node
+	q.Last = node
+	atomic.StoreInt32(&q.Count, 0)
+}
+
+// Drain removes and returns all queued items in FIFO order.
+func (q *Queue) Drain() []interface{} {
+	q.Lock()
+	defer q.Unlock()
+	items := make([]interface{}, 0, atomic.LoadInt32(&q.Count))
+	for q.Head.Next != nil {
+		node := q.Head.Next
+		items = append(items, node.Item)
+		node.Item = nil
+		q.Head = node
+	}
+	q.Last = q.Head
+	atomic.StoreInt32(&q.Count, 0)
+	return items
 }
 
 func (q *Queue) HasNext() bool {

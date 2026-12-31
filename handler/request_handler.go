@@ -49,12 +49,12 @@ func (h HttpRequestHandler) Log(body []byte) (log *logger.LogResult, err error) 
 	if err != nil {
 		return nil, err
 	}
-	line, content := logger.ReadLog(lq.LogDateTime, lq.LogId, lq.FromLineNum)
+	line, content, isEnd := logger.ReadLog(lq.LogDateTime, lq.LogId, lq.FromLineNum)
 	log = &logger.LogResult{
 		FromLineNum: lq.FromLineNum,
 		ToLineNum:   line,
 		LogContent:  content,
-		IsEnd:       true,
+		IsEnd:       isEnd,
 	}
 	return log, err
 }

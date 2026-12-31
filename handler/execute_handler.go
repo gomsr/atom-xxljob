@@ -7,8 +7,10 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -50,6 +52,7 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 	if !ok {
 		logParam := make(map[string]interface{})
 		logParam["logId"] = trigger.LogId
+		logParam["logDateTime"] = trigger.LogDateTime
 		logParam["jobId"] = trigger.JobId
 
 		jobParamMap := make(map[string]map[string]interface{})
@@ -67,7 +70,8 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 		log.Printf("script file not exist,need create. jobId:%d,content:%s\n", trigger.JobId, trigger.GlueSource)
 		s.Lock()
 		defer s.Unlock()
-		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0750)
+		s.cleanOldScriptFiles(trigger.JobId, filepath.Base(path))
+		file, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0750)
 		if err != nil && os.IsNotExist(err) {
 			err = os.MkdirAll(constants.GlueSourcePath, os.ModePerm)
 			if err == nil {
@@ -100,6 +104,7 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 		LogDateTime:           trigger.LogDateTime,
 		JobName:               trigger.ExecutorHandler,
 		JobTag:                path,
+		ExecutorParams:        trigger.ExecutorParams,
 		InputParam:            inputParam,
 		ExecutorTimeout:       trigger.ExecutorTimeout,
 		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
@@ -111,9 +116,26 @@ func (s *ScriptHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *Job
 	return jobParam, nil
 }
 
-func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunParam) error {
+// cleanOldScriptFiles 删除该 jobId 的旧脚本文件（保留当前版本），
+// 对齐 Java ScriptJobHandler 构造时清理旧脚本文件的行为。
+func (s *ScriptHandler) cleanOldScriptFiles(jobId int32, keep string) {
+	entries, err := os.ReadDir(constants.GlueSourcePath)
+	if err != nil {
+		return
+	}
+	prefix := strconv.Itoa(int(jobId)) + "_"
+	for _, e := range entries {
+		if e.IsDir() || e.Name() == keep || !strings.HasPrefix(e.Name(), prefix) {
+			continue
+		}
+		_ = os.Remove(filepath.Join(constants.GlueSourcePath, e.Name()))
+	}
+}
+
+func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunParam) (err error) {
 	logParam := make(map[string]interface{})
 	logParam["logId"] = runParam.LogId
+	logParam["logDateTime"] = runParam.LogDateTime
 	logParam["jobId"] = jobId
 	logParam["jobName"] = runParam.JobName
 	logParam["jobFunc"] = runParam.JobTag
@@ -126,9 +148,15 @@ func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunPa
 	jobParam["logParam"] = logParam
 	jobParam["inputParam"] = runParam.InputParam
 	jobParam["sharding"] = shardParam
+	jobParam["jobContext"] = map[string]interface{}{"executorParams": runParam.ExecutorParams}
 	ctx := context.WithValue(context.Background(), "jobParam", jobParam)
+	logJobStart(ctx, runParam.ExecutorParams)
+	defer func() { logJobEnd(ctx, err) }()
 
 	basePath := logger.GetLogPath(time.Now())
+	if runParam.LogDateTime > 0 {
+		basePath = logger.GetLogPath(time.Unix(runParam.LogDateTime/1000, 0))
+	}
 	if _, err := os.Stat(basePath); os.IsNotExist(err) {
 		s.Lock()
 		os.MkdirAll(basePath, os.ModePerm)
@@ -159,15 +187,24 @@ func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunPa
 		cancelCtx, cancelTimeout = context.WithTimeout(cancelCtx, time.Duration(runParam.ExecutorTimeout)*time.Second)
 		defer cancelTimeout()
 	}
-	runParam.CurrentCancelFunc = canFun
+	runParam.SetCancelFunc(canFun)
 	cmd := exec.CommandContext(cancelCtx, scriptCmd[glueType], args...)
 	logger.Info(ctx, fmt.Sprintf("Script Execute. jobId:%d,logPath:%s,cmd:%s", jobId, logPath, strings.Join(args, " ")))
 	// 文件需要append属性
-	f, _ := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_SYNC|os.O_APPEND, 0755)
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_CREATE|os.O_SYNC|os.O_APPEND, 0755)
+	if err != nil {
+		logger.Info(ctx, "open script log file err:", err)
+		return err
+	}
 	defer f.Close()
 	cmd.Stdout = f
 	cmd.Stderr = f
 	if err := cmd.Run(); err != nil {
+		// 超时回调 502，对齐 Java JobThread 超时分支
+		if errors.Is(cancelCtx.Err(), context.DeadlineExceeded) {
+			logger.Info(ctx, "<br>----------- xxl-job job execute timeout")
+			return &JobError{Code: HandleCodeTimeout, Msg: "job execute timeout "}
+		}
 		logger.Info(ctx, "run script job err:", err)
 		return err
 	}
@@ -175,7 +212,21 @@ func (s *ScriptHandler) Execute(jobId int32, glueType string, runParam *JobRunPa
 }
 
 type BeanHandler struct {
-	RunFunc JobHandlerFunc
+	RunFunc     JobHandlerFunc
+	InitFunc    func()
+	DestroyFunc func()
+}
+
+func (b *BeanHandler) Init() {
+	if b.InitFunc != nil {
+		b.InitFunc()
+	}
+}
+
+func (b *BeanHandler) Destroy() {
+	if b.DestroyFunc != nil {
+		b.DestroyFunc()
+	}
 }
 
 func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRunParam, err error) {
@@ -204,9 +255,14 @@ func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRu
 		LogDateTime:           trigger.LogDateTime,
 		JobName:               trigger.ExecutorHandler,
 		JobTag:                funName,
+		ExecutorParams:        trigger.ExecutorParams,
 		InputParam:            inputParam,
 		ExecutorTimeout:       trigger.ExecutorTimeout,
 		ExecutorBlockStrategy: trigger.ExecutorBlockStrategy,
+	}
+	if trigger.BroadcastTotal > 0 {
+		jobParam.ShardIdx = trigger.BroadcastIndex
+		jobParam.ShardTotal = trigger.BroadcastTotal
 	}
 	return jobParam, err
 }
@@ -214,6 +270,7 @@ func (b *BeanHandler) ParseJob(trigger *transport.TriggerParam) (jobParam *JobRu
 func (b *BeanHandler) Execute(jobId int32, _ string, runParam *JobRunParam) (err error) {
 	logParam := make(map[string]interface{})
 	logParam["logId"] = runParam.LogId
+	logParam["logDateTime"] = runParam.LogDateTime
 	logParam["jobId"] = jobId
 	logParam["jobName"] = runParam.JobName
 	logParam["jobFunc"] = runParam.JobTag
@@ -226,32 +283,51 @@ func (b *BeanHandler) Execute(jobId int32, _ string, runParam *JobRunParam) (err
 	jobParam["logParam"] = logParam
 	jobParam["inputParam"] = runParam.InputParam
 	jobParam["sharding"] = shardParam
+	jobParam["jobContext"] = map[string]interface{}{"executorParams": runParam.ExecutorParams}
 
 	valueCtx, canFun := context.WithCancel(context.Background())
 	defer canFun()
+	valueCtx, resultState := withHandleResult(valueCtx)
 	// 任务超时（协作式取消）：到点触发 cancel，业务函数需监听 ctx 才会退出；
 	// Go 无法强制杀 goroutine，不感知 ctx 的阻塞任务仍需 /kill 或人工干预。
+	runCtx := valueCtx
 	if runParam.ExecutorTimeout > 0 {
 		var cancelTimeout context.CancelFunc
-		valueCtx, cancelTimeout = context.WithTimeout(valueCtx, time.Duration(runParam.ExecutorTimeout)*time.Second)
+		runCtx, cancelTimeout = context.WithTimeout(runCtx, time.Duration(runParam.ExecutorTimeout)*time.Second)
 		defer cancelTimeout()
 	}
 
-	runParam.CurrentCancelFunc = canFun
-	ctx := context.WithValue(valueCtx, "jobParam", jobParam)
+	runParam.SetCancelFunc(canFun)
+	ctx := context.WithValue(runCtx, "jobParam", jobParam)
+	logJobStart(ctx, runParam.ExecutorParams)
+	defer func() { logJobEnd(ctx, err) }()
 	// add recover
 	defer func() {
 		r := recover()
 		if r != nil {
-			err = errors.New(fmt.Sprintf("panic:%v", r))
+			err = fmt.Errorf("panic:%v\n%s", r, string(debug.Stack()))
 			logger.Info(ctx, "job run failed! msg:", err.Error())
 		}
 	}()
 
 	err = b.RunFunc(ctx)
+	// 超时优先，对齐 Java JobThread 的 FutureTask 超时分支（502）
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		logger.Info(ctx, "<br>----------- xxl-job job execute timeout")
+		return &JobError{Code: HandleCodeTimeout, Msg: "job execute timeout "}
+	}
 	if err != nil {
 		logger.Info(ctx, "job run failed! msg:", err.Error())
 		return
+	}
+	if code, msg, hasMsg, set := resultState.read(); set {
+		if code <= 0 {
+			return errors.New("job handle result lost.")
+		}
+		if !hasMsg && code == HandleCodeSuccess {
+			msg = "Success"
+		}
+		return &JobError{Code: code, Msg: msg}
 	}
 
 	return
@@ -259,4 +335,20 @@ func (b *BeanHandler) Execute(jobId int32, _ string, runParam *JobRunParam) (err
 
 func getFunctionName(i interface{}) string {
 	return runtime.FuncForPC(reflect.ValueOf(i).Pointer()).Name()
+}
+
+// logJobStart / logJobEnd 对齐 Java JobThread 的执行日志包裹行与结果汇总行。
+func logJobStart(ctx context.Context, params string) {
+	logger.Info(ctx, "<br>----------- xxl-job job execute start -----------<br>----------- Param:"+params)
+}
+
+func logJobEnd(ctx context.Context, err error) {
+	code, msg := int32(HandleCodeSuccess), "Success"
+	var jobErr *JobError
+	if errors.As(err, &jobErr) {
+		code, msg = jobErr.Code, jobErr.Msg
+	} else if err != nil {
+		code, msg = HandleCodeFail, err.Error()
+	}
+	logger.Info(ctx, fmt.Sprintf("<br>----------- xxl-job job execute end(finish) -----------<br>----------- Result: handleCode=%d, handleMsg = %s", code, msg))
 }
