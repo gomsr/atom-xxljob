@@ -15,17 +15,33 @@ type TriggerParam struct {
 	BroadcastTotal        int32  `json:"broadcastTotal"`        // 分片参数：总分片
 }
 
-type ReturnT struct {
-	Code    int32       `json:"code"`
-	Msg     string      `json:"msg"`
-	Content interface{} `json:"content"`
+// Response mirrors com.xxl.tool.response.Response (3.5.0 replaces ReturnT;
+// Gson omits null fields, hence omitempty).
+type Response struct {
+	Code int32       `json:"code"`
+	Msg  string      `json:"msg,omitempty"`
+	Data interface{} `json:"data,omitempty"`
+}
+
+// Response success/fail helpers mirroring Response.ofSuccess/ofFail.
+func SuccessResponse() Response { return Response{Code: 200, Msg: "Success"} }
+func FailResponse(msg string) Response {
+	if msg == "" {
+		msg = "Fail"
+	}
+	return Response{Code: 500, Msg: msg}
 }
 
 type HandleCallbackParam struct {
-	LogId      int64  `json:"logId"`
-	LogDateTim int64  `json:"logDateTim"`
-	Code       int32  `json:"handleCode"`
-	Msg        string `json:"handleMsg"`
+	LogId       int64  `json:"logId"`
+	LogDateTime int64  `json:"logDateTime"`
+	Code        int32  `json:"handleCode"`
+	Msg         string `json:"handleMsg"`
+}
+
+// CallbackRequest mirrors openapi CallbackRequest (3.5.0 wraps the list).
+type CallbackRequest struct {
+	CallbackList []*HandleCallbackParam `json:"callbackList"`
 }
 
 type RegistryParam struct {
@@ -35,7 +51,7 @@ type RegistryParam struct {
 }
 
 type LogRequest struct {
-	LogDateTim  int64 `json:"logDateTim"`
+	LogDateTime int64 `json:"logDateTime"`
 	LogId       int64 `json:"logId"`
 	FromLineNum int32 `json:"fromLineNum"`
 }

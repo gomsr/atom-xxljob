@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"encoding/json"
 	"github.com/valyala/fasthttp"
 	"log"
@@ -44,10 +45,10 @@ func (r *RequestProcess) pushJob(trigger *transport.TriggerParam) {
 		log.Printf("PutJobToQueue err. jobId:%d,err:%v\n", trigger.JobId, err)
 
 		callback := &transport.HandleCallbackParam{
-			LogId:      trigger.LogId,
-			LogDateTim: trigger.LogDateTime,
-			Code:       http.StatusInternalServerError,
-			Msg:        err.Error(),
+			LogId:       trigger.LogId,
+			LogDateTime: trigger.LogDateTime,
+			Code:        http.StatusInternalServerError,
+			Msg:         err.Error(),
 		}
 		if ne, ok := err.(interface{ Temporary() bool }); ok && ne.Temporary() {
 			callback.Code = http.StatusOK
@@ -59,10 +60,10 @@ func (r *RequestProcess) pushJob(trigger *transport.TriggerParam) {
 
 func (r *RequestProcess) jobRunCallback(logId, logDatetime int64, runErr error) {
 	callback := &transport.HandleCallbackParam{
-		LogId:      logId,
-		LogDateTim: logDatetime,
-		Code:       http.StatusOK,
-		Msg:        "success",
+		LogId:       logId,
+		LogDateTime: logDatetime,
+		Code:        http.StatusOK,
+		Msg:         "Success",
 	}
 	if runErr != nil {
 		if ne, ok := runErr.(interface{ Temporary() bool }); !ok || !ne.Temporary() {
@@ -76,47 +77,64 @@ func (r *RequestProcess) jobRunCallback(logId, logDatetime int64, runErr error) 
 }
 
 func (r *RequestProcess) RequestProcess(ctx *fasthttp.RequestCtx) {
-	path := string(ctx.Request.URI().Path())
-	returnt := transport.ReturnT{
-		Code: http.StatusOK,
-		Msg:  "success",
+	// 3.5.0 EmbedServer#dispatchRequest: POST-only + double header auth.
+	returnt := transport.SuccessResponse()
+	if !bytes.Equal(ctx.Method(), []byte(fasthttp.MethodPost)) {
+		returnt = transport.FailResponse("invalid request, HttpMethod not support.")
+		bytes, _ := json.Marshal(&returnt)
+		ctx.Success("application/json", bytes)
+		return
 	}
+	accessToken := string(ctx.Request.Header.Peek("XXL-JOB-ACCESS-TOKEN"))
+	appname := string(ctx.Request.Header.Peek("XXL-JOB-APPNAME"))
+	if accessToken == "" || appname == "" {
+		returnt = transport.FailResponse("invalid request, accessToken or appname is empty.")
+		bytes, _ := json.Marshal(&returnt)
+		ctx.Success("application/json", bytes)
+		return
+	}
+	if accessToken != r.adminServer.GetToken() || appname != r.adminServer.Appname() {
+		returnt = transport.FailResponse("invalid request, accessToken or appname invalid.")
+		bytes, _ := json.Marshal(&returnt)
+		ctx.Success("application/json", bytes)
+		return
+	}
+
+	path := string(ctx.Request.URI().Path())
 	switch path {
+	case "/beat":
 	case "/idleBeat":
 		jobId, err := r.ReqHandler.IdleBeat(ctx.Request.Body())
 		if err != nil {
-			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt = transport.FailResponse(err.Error())
 		} else {
 			if r.JobHandler.HasRunning(jobId) {
-				returnt.Code = http.StatusInternalServerError
-				returnt.Msg = "the server busy"
+				returnt = transport.FailResponse("job thread is running or has trigger queue.")
 			}
 		}
 	case "/log":
 		l, err := r.ReqHandler.Log(ctx.Request.Body())
 		if err != nil {
-			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt = transport.FailResponse(err.Error())
 		} else {
-			returnt.Content = l
+			returnt.Data = l
 		}
 	case "/kill":
 		jobId, err := r.ReqHandler.Kill(ctx.Request.Body())
 		if err != nil {
-			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt = transport.FailResponse(err.Error())
 		} else {
 			r.JobHandler.cancelJob(jobId)
 		}
-	default:
+	case "/trigger":
 		ta, err := r.ReqHandler.Run(ctx.Request.Body())
 		if err != nil {
 			log.Printf("PushJob. triggerParams: %+v\n", ta)
-			returnt.Code = http.StatusInternalServerError
-			returnt.Msg = err.Error()
+			returnt = transport.FailResponse(err.Error())
 		}
 		go r.pushJob(ta)
+	default:
+		returnt = transport.FailResponse("invalid request, uri-mapping(" + path + ") not found.")
 	}
 
 	bytes, _ := json.Marshal(&returnt)

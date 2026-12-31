@@ -148,7 +148,7 @@ func (s *XxlAdminServer) requestAdminApi(op func(string, interface{}) bool, para
 }
 
 func (s *XxlAdminServer) registerExe(address string, param interface{}) bool {
-	resMap, err := RegisterJobExecutor(address, s.AccessToken, param.(*transport.RegistryParam), s.Timeout)
+	resMap, err := RegisterJobExecutor(address, s.AccessToken, s.Appname(), param.(*transport.RegistryParam), s.Timeout)
 	if err == nil && resMap["code"].(float64) == http.StatusOK {
 		return true
 	} else {
@@ -157,7 +157,7 @@ func (s *XxlAdminServer) registerExe(address string, param interface{}) bool {
 }
 
 func (s *XxlAdminServer) removerRegister(address string, param interface{}) bool {
-	resMap, err := RemoveJobExecutor(address, s.AccessToken, param.(*transport.RegistryParam), s.Timeout)
+	resMap, err := RemoveJobExecutor(address, s.AccessToken, s.Appname(), param.(*transport.RegistryParam), s.Timeout)
 	if err == nil && resMap["code"].(float64) == http.StatusOK {
 		return true
 	} else {
@@ -166,7 +166,7 @@ func (s *XxlAdminServer) removerRegister(address string, param interface{}) bool
 }
 
 func (s *XxlAdminServer) apiCallback(address string, param interface{}) bool {
-	resMap, err := ApiCallback(address, s.AccessToken, param.([]*transport.HandleCallbackParam), s.Timeout)
+	resMap, err := ApiCallback(address, s.AccessToken, s.Appname(), param.([]*transport.HandleCallbackParam), s.Timeout)
 	if err == nil && resMap["code"].(float64) == http.StatusOK {
 		return true
 	} else {
@@ -182,6 +182,9 @@ func (s *XxlAdminServer) setAddressValid(address string, flag int) {
 		address.RequestTime = time.Now().Unix()
 	}
 }
+
+// Appname returns the configured executor appname (XXL-JOB-APPNAME header).
+func (s *XxlAdminServer) Appname() string { return s.executor.AppName }
 
 func (s *XxlAdminServer) GetToken() string {
 	if len(s.AccessToken) > 0 {

@@ -9,8 +9,9 @@ import (
 	"time"
 )
 
-func ApiCallback(address string, accessToken map[string]string, callbackParam []*transport.HandleCallbackParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
-	bytesData, err := json.Marshal(callbackParam)
+func ApiCallback(address string, accessToken map[string]string, appname string, callbackParam []*transport.HandleCallbackParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
+	// 3.5.0: the callback body is {callbackList:[...]} instead of a raw array.
+	bytesData, err := json.Marshal(&transport.CallbackRequest{CallbackList: callbackParam})
 	if err != nil {
 		return respMap, err
 	}
@@ -25,6 +26,8 @@ func ApiCallback(address string, accessToken map[string]string, callbackParam []
 			request.Header.Set(k, v)
 		}
 	}
+	// 3.5.0: XXL-JOB-APPNAME header is required alongside the access token.
+	request.Header.Set("XXL-JOB-APPNAME", appname)
 	client := http.Client{
 		Timeout: timeout,
 	}
@@ -42,7 +45,8 @@ func ApiCallback(address string, accessToken map[string]string, callbackParam []
 	return respMap, nil
 }
 
-func RegisterJobExecutor(address string, accessToken map[string]string, param *transport.RegistryParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
+// RegisterJobExecutor registers one executor address to admin.
+func RegisterJobExecutor(address string, accessToken map[string]string, appname string, param *transport.RegistryParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
 	bytesData, err := json.Marshal(param)
 	if err != nil {
 		return respMap, err
@@ -58,6 +62,8 @@ func RegisterJobExecutor(address string, accessToken map[string]string, param *t
 			request.Header.Set(k, v)
 		}
 	}
+	// 3.5.0: XXL-JOB-APPNAME header is required alongside the access token.
+	request.Header.Set("XXL-JOB-APPNAME", appname)
 	client := http.Client{
 		Timeout: timeout,
 	}
@@ -75,7 +81,7 @@ func RegisterJobExecutor(address string, accessToken map[string]string, param *t
 	return respMap, nil
 }
 
-func RemoveJobExecutor(address string, accessToken map[string]string, param *transport.RegistryParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
+func RemoveJobExecutor(address string, accessToken map[string]string, appname string, param *transport.RegistryParam, timeout time.Duration) (respMap map[string]interface{}, err error) {
 	bytesData, err := json.Marshal(param)
 	if err != nil {
 		return respMap, err
@@ -91,6 +97,8 @@ func RemoveJobExecutor(address string, accessToken map[string]string, param *tra
 			request.Header.Set(k, v)
 		}
 	}
+	// 3.5.0: XXL-JOB-APPNAME header is required alongside the access token.
+	request.Header.Set("XXL-JOB-APPNAME", appname)
 	client := http.Client{Timeout: timeout}
 	resp, err := client.Do(request)
 	if err != nil {
