@@ -1,42 +1,115 @@
-# xxl-job-client
+# atom-xxljob
 
-## xxl-job go sdk
-兼容 xxl-job v2.4.0
+xxl-job 的 Go 执行器 SDK，兼容 xxl-job v2.4.x。执行器侧基于 fasthttp 内嵌 HTTP 服务，负责向调度中心（admin）注册、心跳续约、接收调度（`/run`）、回调执行结果（`/callback`）。
 
-## demo
+## 安装
+
+```bash
+go get github.com/gomsr/atom-xxljob
+```
+
+## 快速开始
+
+推荐使用 `xxl.NewRunner` + `xxl.WrapJob`：
 
 ```go
 package main
 
 import (
 	"context"
-	"fmt"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
 	xxl "github.com/gomsr/atom-xxljob"
+	"github.com/gomsr/atom-xxljob/configx"
 	"github.com/gomsr/atom-xxljob/logger"
-	"github.com/gomsr/atom-xxljob/option"
-	"log"
 )
 
+const HandlerHelloWorld = "helloWorldJobHandler" // admin「任务管理」里填的 JobHandler
+
 func main() {
-	client := xxl.NewXxlClient(
-		option.WithAppName("执行器的名字"),
-		option.WithClientPort(8080),
-		option.WithAdminAddress("xxl-job接入地址"),
-	)
-	defer func() {
-		client.ExitApplication()
-		client.Close()
-	}()
-	client.RegisterJob("HelloWorld", HelloWorld)
-	if err := client.Run(); err != nil {
-		log.Println(err)
-	}
+	runner := xxl.NewRunner(configx.ClientConfig{
+		AppName:     "demo-app",                                  // 与 admin 执行器 AppName 一致
+		Port:        9998,                                        // 内嵌 HTTP 服务端口
+		AdminAddr:   []string{"http://127.0.0.1:8080/xxl-job-admin"},
+		AccessToken: "default_token",                             // 与 admin 一致，未开启可留空
+		Timeout:     5 * time.Second,
+		BeatTime:    10 * time.Second,
+	})
+
+	// WrapJob：统一记录执行器日志（admin 可见），并把 error 回传 admin
+	runner.RegisterJob(HandlerHelloWorld, xxl.WrapJob("示例任务", HelloWorld))
+
+	runner.Start()        // 非阻塞启动：注册 + 心跳 + 监听调度
+	defer runner.Stop()   // 进程退出前反注册
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+	<-quit
 }
 
 func HelloWorld(ctx context.Context) error {
-	for i := 0; i < 100; i++ {
-		logger.Info(ctx, fmt.Sprintf("hello world:%d", i))
-	}
-	return nil
+	logger.Info(ctx, "hello world") // 在 admin「执行日志」中可见
+	return nil                      // 返回 error 即本次调度失败
 }
 ```
+
+完整可运行示例见 [test/main.go](test/main.go)。
+
+## 配置项
+
+| 字段 | 说明 | 默认值 |
+|---|---|---|
+| `admin-addr` | admin 地址列表，需含 `/xxl-job-admin` 上下文路径；多个地址容灾轮询 | `http://xxljob-admin-dev:8080/xxl-job-admin` |
+| `access-token` | 与 admin 一致的通信令牌（请求头 `XXL-JOB-ACCESS-TOKEN`） | 空 |
+| `app-name` | 执行器名称，与 admin「执行器管理」的 AppName 一致 | `go-default-executor` |
+| `port` | 执行器内嵌 HTTP 服务端口（admin 调度/回调使用） | `9998` |
+| `timeout` | 调用 admin 接口的超时时间 | `5s` |
+| `beat-time` | 向 admin 心跳续约间隔，必须小于 30s（admin 心跳超时 30s） | `10s` |
+| `log-level` | 日志级别 | — |
+
+配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载（配合 `conf.UseEnv()` 支持 `${ENV}` 展开）。
+
+## 注册进阶用法
+
+除了 `NewRunner(configx.ClientConfig{...})`，也支持函数式 Options：
+
+```go
+client := xxl.NewXxlClientOps(
+	configx.WithAppName("demo-app"),
+	configx.WithClientPort(9998),
+	configx.WithAdminAddress("http://127.0.0.1:8080/xxl-job-admin"),
+	configx.WithAccessToken("default_token"),
+	configx.WithAdminTimeout(5 * time.Second),
+	configx.WithBeatTime(10 * time.Second),
+)
+defer func() {
+	client.ExitApplication()
+	_ = client.Close()
+}()
+client.RegisterJob("helloWorldJobHandler", HelloWorld)
+if err := client.Run(); err != nil { // Run 阻塞运行
+	log.Println(err)
+}
+```
+
+任务 handler 签名统一为 `func(ctx context.Context) error`（`handler.JobHandlerFunc`）：
+
+- 返回 `nil`：本次调度成功，admin 记录执行成功；
+- 返回 `error`：本次调度失败，admin 标记失败，配合任务配置的失败重试次数和告警邮件生效；
+- 任务参数（admin 任务配置里的 ExecutorParams）通过 `ctx` 传入，`logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看。
+
+## admin 控制台侧配置
+
+1. **执行器管理**：新增执行器，AppName 填配置里的 `app-name`，注册方式选「自动注册」；
+2. **任务管理**：新建任务，JobHandler 填 `RegisterJob` 注册的名字（约定以 `JobHandler` 结尾，如 `helloWorldJobHandler`），路由策略、Cron、阻塞策略、失败重试次数按需配置；
+3. 启动服务后，执行器会在 10s 内出现在「执行器管理」的 OnLine 机器列表里。
+
+## 注意事项
+
+- **网络连通性**：调度链路是 admin → 执行器的 `POST http://<执行器IP>:9998/run`，所以 admin 必须能直接访问执行器容器/主机的 `port`。Docker 部署时两者要在同一网络，且注意容器重建后 IP 变化、注册表残留旧地址的问题。
+- **注册 IP**：执行器按网卡遍历取第一个非 loopback IPv4 注册，多网卡/多容器网络的部署要确保 admin 路由可达该 IP。
+- **心跳**：`beat-time` 必须小于 admin 的 30s 心跳超时，否则执行器会被判下线。
+- **优雅退出**：进程退出前务必调用 `Stop()`（或 `ExitApplication()`），否则 admin 上会残留注册信息直到心跳过期。
