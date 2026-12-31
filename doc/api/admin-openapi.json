@@ -1,0 +1,229 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "XXL-JOB Admin OpenAPI (executor -> admin)",
+    "description": "执行器作为客户端调用 admin 的 3.5.0 协议接口。对应 admin 侧 OpenApiController（/api/{uri}）与 ExecutorBiz 的注册/回调能力。\n\n公共约定：\n- 仅支持 POST，Content-Type: application/json;charset=UTF-8；\n- 两个请求头均为必填：XXL-JOB-ACCESS-TOKEN（该执行器分组配置的 accessToken）、XXL-JOB-APPNAME（执行器AppName）；\n- 响应统一为 Response{code, msg, data}，code=200 成功，code=500 失败（msg 为失败原因）；\n- admin 校验 appname 对应的 xxl_job_group.access_token 与请求头 accessToken 一致，否则拒绝。",
+    "version": "3.5.0"
+  },
+  "servers": [
+    {
+      "url": "http://{adminAddress}",
+      "variables": {
+        "adminAddress": {
+          "default": "127.0.0.1:8080",
+          "description": "调度中心地址，如 xxl-job-admin:8080"
+        }
+      }
+    }
+  ],
+  "tags": [
+    { "name": "registry", "description": "执行器注册与心跳" },
+    { "name": "callback", "description": "任务执行结果回调" }
+  ],
+  "paths": {
+    "/api/registry": {
+      "post": {
+        "tags": ["registry"],
+        "summary": "执行器注册/心跳",
+        "description": "执行器启动后周期性调用（默认每 30s 一次，即 BEAT_TIMEOUT）。admin 将地址写入 xxl_job_registry；超过 90s（DEAD_TIMEOUT）无心跳的注册记录会被清理。执行器自动发现地址列表即来源于此。",
+        "operationId": "registry",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegistryRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "注册结果（HTTP 恒为 200，业务结果看 body.code）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/registryRemove": {
+      "post": {
+        "tags": ["registry"],
+        "summary": "执行器注销",
+        "description": "执行器优雅停机时调用，admin 立即从 xxl_job_registry 摘除该地址，无需等待心跳过期。",
+        "operationId": "registryRemove",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/RegistryRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "注销结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/callback": {
+      "post": {
+        "tags": ["callback"],
+        "summary": "任务执行结果回调",
+        "description": "任务执行完成（成功/失败/被阻塞策略丢弃）后批量上报。admin 更新 xxl_job_log 的 handle_code/handle_msg；handleCode!=200 的记录交由失败监控线程扫描并触发告警。支持一次上报多条（批量回调）。",
+        "operationId": "callback",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/CallbackRequest" },
+              "example": {
+                "callbackList": [
+                  { "logId": 3677, "logDateTime": 1798745709350, "handleCode": 200, "handleMsg": null },
+                  { "logId": 3678, "logDateTime": 1798745769350, "handleCode": 500, "handleMsg": "job run failed! msg: connection refused" }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "回调处理结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "AccessTokenHeader": {
+        "name": "XXL-JOB-ACCESS-TOKEN",
+        "in": "header",
+        "required": true,
+        "description": "调度通讯令牌，必须等于该执行器分组（xxl_job_group.access_token）配置的 token",
+        "schema": { "type": "string" },
+        "example": "default_token"
+      },
+      "AppnameHeader": {
+        "name": "XXL-JOB-APPNAME",
+        "in": "header",
+        "required": true,
+        "description": "执行器 AppName（3.5.0 新增，admin 按它定位执行器分组并校验 token）",
+        "schema": { "type": "string" },
+        "example": "rpc-pms-executor"
+      }
+    },
+    "schemas": {
+      "RegistryRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.admin.dto.RegistryRequest",
+        "required": ["registryGroup", "registryKey", "registryValue"],
+        "properties": {
+          "registryGroup": {
+            "type": "string",
+            "description": "固定 EXECUTOR",
+            "example": "EXECUTOR"
+          },
+          "registryKey": {
+            "type": "string",
+            "description": "执行器 AppName",
+            "example": "rpc-pms-executor"
+          },
+          "registryValue": {
+            "type": "string",
+            "description": "执行器注册地址（admin 调度时直连）",
+            "example": "http://172.20.0.3:9998"
+          }
+        }
+      },
+      "CallbackRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.admin.dto.CallbackRequest（3.5.0 由裸数组改为包装对象）",
+        "required": ["callbackList"],
+        "properties": {
+          "callbackList": {
+            "type": "array",
+            "items": { "$ref": "#/components/schemas/CallbackData" }
+          }
+        }
+      },
+      "CallbackData": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.admin.dto.CallbackData（2.x 名为 HandleCallbackParam，JSON 字段不变）",
+        "required": ["logId", "logDateTime", "handleCode"],
+        "properties": {
+          "logId": {
+            "type": "integer",
+            "format": "int64",
+            "description": "调度日志 ID（xxl_job_log.id）",
+            "example": 3677
+          },
+          "logDateTime": {
+            "type": "integer",
+            "format": "int64",
+            "description": "调度日志时间戳（毫秒），即 trigger 时下发的 logDateTime",
+            "example": 1798745709350
+          },
+          "handleCode": {
+            "type": "integer",
+            "format": "int32",
+            "description": "执行结果码：200 成功，500 失败（对应 XxlJobContext.HANDLE_CODE_SUCCESS/FAIL）",
+            "example": 200,
+            "enum": [200, 500]
+          },
+          "handleMsg": {
+            "type": "string",
+            "nullable": true,
+            "description": "执行备注（失败原因、业务输出等），成功时可为空"
+          }
+        }
+      },
+      "ResponseVoid": {
+        "type": "object",
+        "description": "对应 com.xxl.tool.response.Response<Void>",
+        "required": ["code"],
+        "properties": {
+          "code": {
+            "type": "integer",
+            "format": "int32",
+            "description": "业务码：200 成功，500 失败",
+            "example": 200
+          },
+          "msg": {
+            "type": "string",
+            "nullable": true,
+            "description": "提示信息，失败时为原因"
+          },
+          "data": {
+            "nullable": true,
+            "description": "本组接口不携带数据"
+          }
+        }
+      }
+    }
+  }
+}

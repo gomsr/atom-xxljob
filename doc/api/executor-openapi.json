@@ -1,0 +1,300 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "XXL-JOB Executor API (admin -> executor)",
+    "description": "admin 作为客户端调用执行器内嵌 HTTP 服务的 3.5.0 协议接口。执行器监听在配置的端口（默认 9998），Java 侧对应 EmbedServer#dispatchRequest，Go 侧对应 atom-xxljob 的 handler.RequestProcess。\n\n公共约定：\n- 仅支持 POST，Content-Type: application/json;charset=UTF-8；\n- 两个请求头均为必填：XXL-JOB-ACCESS-TOKEN、XXL-JOB-APPNAME，执行器校验与本机配置一致，否则拒绝（3.5.0 新增 appname 双重校验）；\n- 2.x 的 /run 在 3.5.0 改名为 /trigger；\n- 响应统一为 Response{code, msg, data}，code=200 成功，code=500 失败。",
+    "version": "3.5.0"
+  },
+  "servers": [
+    {
+      "url": "http://{executorAddress}",
+      "variables": {
+        "executorAddress": {
+          "default": "127.0.0.1:9998",
+          "description": "执行器注册地址，如 172.20.0.3:9998"
+        }
+      }
+    }
+  ],
+  "tags": [
+    { "name": "health", "description": "探活与空闲检测" },
+    { "name": "job", "description": "任务调度与终止" },
+    { "name": "log", "description": "执行日志查询" }
+  ],
+  "paths": {
+    "/beat": {
+      "post": {
+        "tags": ["health"],
+        "summary": "探活",
+        "description": "检测执行器是否存活，不携带业务语义。",
+        "operationId": "beat",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "responses": {
+          "200": {
+            "description": "探活结果",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" },
+                "example": { "code": 200 }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/idleBeat": {
+      "post": {
+        "tags": ["health"],
+        "summary": "空闲检测",
+        "description": "判断指定任务在当前执行器上是否空闲（任务线程未在运行且触发队列非空）。路由策略为「故障转移 FAILOVER」时 admin 逐个执行器调用直到找到空闲的；「忙碌转移 BUSYOVER」时在触发失败后调用寻找空闲节点。",
+        "operationId": "idleBeat",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/IdleBeatRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "空闲返回 code=200；忙碌返回 code=500, msg=job thread is running or has trigger queue.",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" },
+                "examples": {
+                  "idle": { "value": { "code": 200 } },
+                  "busy": { "value": { "code": 500, "msg": "job thread is running or has trigger queue." } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/trigger": {
+      "post": {
+        "tags": ["job"],
+        "summary": "触发任务执行",
+        "description": "调度时间到点由 admin 下发任务（2.x 的 /run 在 3.5.0 改名 /trigger）。执行器按 executorBlockStrategy 处理阻塞（单机串行排队 / 丢弃后续调度 / 覆盖之前调度），校验通过后入队异步执行，执行结果通过 /api/callback 异步回传 admin。Java 版为同步校验（handler 不存在、GLUE 不支持、DISCARD_LATER 阻塞时立即返回 code=500）；Go 版 atom-xxljob 为异步校验（响应恒为 200，失败经回调上报）。",
+        "operationId": "trigger",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/TriggerRequest" },
+              "example": {
+                "jobId": 12,
+                "executorHandler": "productSalesCountJobHandler",
+                "executorParams": "date=2026-12-31",
+                "executorBlockStrategy": "SERIAL_EXECUTION",
+                "executorTimeout": 0,
+                "logId": 3677,
+                "logDateTime": 1798745709350,
+                "glueType": "BEAN",
+                "glueSource": "",
+                "glueUpdatetime": 0,
+                "broadcastIndex": 0,
+                "broadcastTotal": 1
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "触发受理结果（受理成功不代表执行成功，执行结果见 /api/callback）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" },
+                "examples": {
+                  "accepted": { "value": { "code": 200 } },
+                  "handlerNotFound": { "value": { "code": 500, "msg": "job handler [xxxJobHandler] not found." } },
+                  "discard": { "value": { "code": 500, "msg": "block strategy effect：丢弃后续调度" } }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/kill": {
+      "post": {
+        "tags": ["job"],
+        "summary": "终止任务",
+        "description": "终止指定任务：移除任务线程、取消运行中任务并清空触发队列。无论任务是否在运行都返回 code=200（任务不存在时 msg 为 job thread already killed.）。",
+        "operationId": "kill",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/KillRequest" }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "终止结果（恒为 code=200）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseVoid" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/log": {
+      "post": {
+        "tags": ["log"],
+        "summary": "分页拉取执行日志",
+        "description": "控制台「调度日志 -> 执行日志」滚动查看时调用。日志存储在执行器本地 {logPath}/yyyy-MM-dd/{logId}.log，按行号增量读取。",
+        "operationId": "log",
+        "parameters": [
+          { "$ref": "#/components/parameters/AccessTokenHeader" },
+          { "$ref": "#/components/parameters/AppnameHeader" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": { "$ref": "#/components/schemas/LogRequest" },
+              "example": { "logDateTime": 1798745709350, "logId": 3677, "fromLineNum": 1 }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "日志片段（data 为 LogData，isEnd=true 表示已读到文件末尾）",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ResponseLogData" },
+                "example": {
+                  "code": 200,
+                  "data": {
+                    "fromLineNum": 1,
+                    "toLineNum": 25,
+                    "logContent": "2026-12-31 09:35:09 [xxl-job] job start\n...",
+                    "isEnd": false
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "AccessTokenHeader": {
+        "name": "XXL-JOB-ACCESS-TOKEN",
+        "in": "header",
+        "required": true,
+        "description": "调度通讯令牌，必须与执行器配置的 accessToken 一致",
+        "schema": { "type": "string" },
+        "example": "default_token"
+      },
+      "AppnameHeader": {
+        "name": "XXL-JOB-APPNAME",
+        "in": "header",
+        "required": true,
+        "description": "执行器 AppName（3.5.0 新增，执行器校验与本机配置一致）",
+        "schema": { "type": "string" },
+        "example": "rpc-pms-executor"
+      }
+    },
+    "schemas": {
+      "TriggerRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.executor.dto.TriggerRequest",
+        "required": ["jobId", "executorHandler", "logId", "logDateTime", "glueType"],
+        "properties": {
+          "jobId": { "type": "integer", "format": "int32", "description": "任务 ID", "example": 12 },
+          "executorHandler": { "type": "string", "description": "任务标识（JobHandler 名，BEAN 模式必填）", "example": "productSalesCountJobHandler" },
+          "executorParams": { "type": "string", "description": "任务参数（3.5.0 上限 2048 字符）" },
+          "executorBlockStrategy": { "type": "string", "description": "阻塞处理策略：SERIAL_EXECUTION 单机串行 / DISCARD_LATER 丢弃后续调度 / COVER_EARLY 覆盖之前调度", "enum": ["SERIAL_EXECUTION", "DISCARD_LATER", "COVER_EARLY"] },
+          "executorTimeout": { "type": "integer", "format": "int32", "description": "任务超时时间（秒），大于 0 时生效", "example": 0 },
+          "logId": { "type": "integer", "format": "int64", "description": "本次调度日志 ID（回调时原样带回）", "example": 3677 },
+          "logDateTime": { "type": "integer", "format": "int64", "description": "本次调度日志时间戳（毫秒），日志文件定位依据", "example": 1798745709350 },
+          "glueType": { "type": "string", "description": "任务模式：BEAN / GLUE_GROOVY / GLUE_SHELL / GLUE_PYTHON / GLUE_PHP / GLUE_NODEJS / GLUE_POWERSHELL", "example": "BEAN" },
+          "glueSource": { "type": "string", "description": "GLUE 脚本代码（非 BEAN 模式下发）" },
+          "glueUpdatetime": { "type": "integer", "format": "int64", "description": "GLUE 脚本更新时间，用于判断是否需要重新加载" },
+          "broadcastIndex": { "type": "integer", "format": "int32", "description": "分片参数：当前分片序号（从 0 开始）", "example": 0 },
+          "broadcastTotal": { "type": "integer", "format": "int32", "description": "分片参数：总分片数（广播分片任务 > 1）", "example": 1 }
+        }
+      },
+      "IdleBeatRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.executor.dto.IdleBeatRequest",
+        "required": ["jobId"],
+        "properties": {
+          "jobId": { "type": "integer", "format": "int32", "description": "任务 ID", "example": 12 }
+        }
+      },
+      "KillRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.executor.dto.KillRequest",
+        "required": ["jobId"],
+        "properties": {
+          "jobId": { "type": "integer", "format": "int32", "description": "任务 ID", "example": 12 }
+        }
+      },
+      "LogRequest": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.executor.dto.LogRequest（2.x 字段 logDateTim 已改为 logDateTime）",
+        "required": ["logDateTime", "logId", "fromLineNum"],
+        "properties": {
+          "logDateTime": { "type": "integer", "format": "int64", "description": "调度日志时间戳（毫秒）", "example": 1798745709350 },
+          "logId": { "type": "integer", "format": "int64", "description": "调度日志 ID", "example": 3677 },
+          "fromLineNum": { "type": "integer", "format": "int32", "description": "起始行号（从 1 开始，增量拉取时传上次返回的 toLineNum）", "example": 1 }
+        }
+      },
+      "LogData": {
+        "type": "object",
+        "description": "对应 com.xxl.job.core.openapi.executor.dto.LogData",
+        "required": ["fromLineNum", "toLineNum", "logContent", "isEnd"],
+        "properties": {
+          "fromLineNum": { "type": "integer", "format": "int32", "description": "本次读取起始行号" },
+          "toLineNum": { "type": "integer", "format": "int32", "description": "本次读取结束行号" },
+          "logContent": { "type": "string", "description": "日志内容（纯文本）" },
+          "isEnd": { "type": "boolean", "description": "是否已读到文件末尾" }
+        }
+      },
+      "ResponseVoid": {
+        "type": "object",
+        "description": "对应 com.xxl.tool.response.Response<Void>",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "integer", "format": "int32", "description": "业务码：200 成功，500 失败", "example": 200 },
+          "msg": { "type": "string", "nullable": true, "description": "提示信息，失败时为原因" },
+          "data": { "nullable": true, "description": "不携带数据" }
+        }
+      },
+      "ResponseLogData": {
+        "type": "object",
+        "description": "Response<LogData>",
+        "required": ["code"],
+        "properties": {
+          "code": { "type": "integer", "format": "int32", "description": "业务码：200 成功，500 失败", "example": 200 },
+          "msg": { "type": "string", "nullable": true },
+          "data": { "$ref": "#/components/schemas/LogData" }
+        }
+      }
+    }
+  }
+}
