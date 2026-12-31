@@ -39,8 +39,9 @@ func main() {
 		BeatTime:    10 * time.Second,
 	})
 
-	// WrapJob：统一记录执行器日志（admin 可见），并把 error 回传 admin
-	runner.RegisterJob(HandlerHelloWorld, xxl.WrapJob("示例任务", HelloWorld))
+	// 直接注册 handler，签名固定为 func(ctx context.Context) error；
+	// 也可以用 xxl.WrapJob("任务名", func() error) 包装不依赖 ctx 的业务函数
+	runner.RegisterJob(HandlerHelloWorld, HelloWorld)
 
 	runner.Start()        // 非阻塞启动：注册 + 心跳 + 监听调度
 	defer runner.Stop()   // 进程退出前反注册
@@ -73,6 +74,26 @@ func HelloWorld(ctx context.Context) error {
 配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载（配合 `conf.UseEnv()` 支持 `${ENV}` 展开）。
 
 ## 注册进阶用法
+
+任务 handler 有两种注册方式：
+
+- **直接注册**：`runner.RegisterJob(name, handler)`，handler 签名固定为 `func(ctx context.Context) error`（`handler.JobHandlerFunc`）；
+- **WrapJob 包装**：业务函数不需要 ctx 时，用 `xxl.WrapJob("任务名", func() error) error` 包装普通函数，统一记录执行器日志并把 error 回传 admin：
+
+```go
+runner.RegisterJob("bizJobJobHandler", xxl.WrapJob("示例任务", func() error {
+	if err := doBusiness(); err != nil {
+		return err // 返回 error 即本次调度失败
+	}
+	return nil
+}))
+```
+
+handler 的行为约定：
+
+- 返回 `nil`：本次调度成功，admin 记录执行成功；
+- 返回 `error`：本次调度失败，admin 标记失败，配合任务配置的失败重试次数和告警邮件生效；
+- 任务参数（admin 任务配置里的 ExecutorParams）通过 `ctx` 传入，`logger.Info(ctx, ...)` 写入的日志可在 admin「调度日志 → 执行日志」中查看。
 
 除了 `NewRunner(configx.ClientConfig{...})`，也支持函数式 Options：
 

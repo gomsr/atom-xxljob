@@ -25,6 +25,7 @@ import (
 // 任务 handler 名称，在 admin「任务管理」新建任务时填入 JobHandler 字段。
 const (
 	HandlerHelloWorld = "helloWorldJobHandler"
+	HandlerBizJob     = "bizJobJobHandler"
 )
 
 func main() {
@@ -43,9 +44,13 @@ func main() {
 		BeatTime: 10 * time.Second,
 	})
 
-	// 注册任务：WrapJob 会统一记录执行器日志（admin「调度日志 -> 执行日志」可见），
-	// 并把业务函数的 error 回传给 admin 作为本次调度结果。
-	runner.RegisterJob(HandlerHelloWorld, xxl.WrapJob("示例：HelloWorld", HelloWorld))
+	// 注册方式一：直接注册 handler，签名固定为 func(ctx context.Context) error。
+	// logger.Info 写入的日志在 admin「调度日志 -> 执行日志」中可见。
+	runner.RegisterJob(HandlerHelloWorld, HelloWorld)
+
+	// 注册方式二：业务函数不需要 ctx 时，用 WrapJob 包装普通的 func() error，
+	// 统一记录执行器日志并把 error 回传给 admin 作为本次调度结果。
+	runner.RegisterJob(HandlerBizJob, xxl.WrapJob("示例：业务函数", BizJob))
 
 	// 非阻塞启动，注册成功后向 admin 心跳续约，等待调度
 	runner.Start()
@@ -57,13 +62,18 @@ func main() {
 	<-quit
 }
 
-// HelloWorld 是无参任务：签名固定为 func(ctx context.Context) error，
-// 返回非 nil error 即视为本次执行失败（admin 会标记失败并触发重试/告警）。
+// HelloWorld 直接作为 handler 注册：返回非 nil error 即视为本次执行失败
+// （admin 会标记失败并触发重试/告警）。
 func HelloWorld(ctx context.Context) error {
 	for i := 0; i < 3; i++ {
-		// logger.Info 写入的日志在 admin「调度日志 -> 执行日志」中可见
 		logger.Info(ctx, fmt.Sprintf("hello world:%d", i))
 		time.Sleep(time.Second)
 	}
+	return nil
+}
+
+// BizJob 是不依赖 ctx 的业务函数（func() error），由 WrapJob 包装后注册。
+func BizJob() error {
+	fmt.Println("biz job executed")
 	return nil
 }
