@@ -10,8 +10,8 @@
       "url": "http://{adminAddress}",
       "variables": {
         "adminAddress": {
-          "default": "127.0.0.1:8080",
-          "description": "调度中心地址，如 xxl-job-admin:8080"
+          "default": "127.0.0.1:8080/xxl-job-admin",
+          "description": "调度中心地址（含 /xxl-job-admin 上下文路径），如 xxl-job-admin:8080/xxl-job-admin"
         }
       }
     }

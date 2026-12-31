@@ -25,7 +25,8 @@
    - `XXL-JOB-APPNAME`：执行器 AppName。admin 按它找到 `xxl_job_group` 并校验该分组的 `access_token`（token 已按执行器维度隔离，不再是全局唯一）；executor 校验与本机配置一致；
    - 任一 header 缺失 → `code=500, msg="invalid request, accessToken or appname is empty."`；不匹配 → `"invalid request, accessToken or appname invalid."`；
 3. **统一响应体** `Response{code, msg, data}`（`com.xxl.tool.response.Response`）：`code=200` 成功、`500` 失败；Gson/Java 侧省略 null 字段，Go 侧用 `omitempty` 对齐；
-4. 非法路径返回 `code=500, msg="invalid request, uri-mapping(<path>) not found."`。
+4. 非法路径返回 `code=500, msg="invalid request, uri-mapping(<path>) not found."`；
+5. **admin 地址需带 `/xxl-job-admin` 上下文路径**（Java 3.5.0 默认 `server.servlet.context-path=/xxl-job-admin`），即 executor 实际请求 `http://<admin>/xxl-job-admin/api/{uri}`，不带该前缀会 404。
 
 ## 一次典型调度的时序
 
