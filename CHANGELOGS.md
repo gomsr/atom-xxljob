@@ -1,6 +1,6 @@
-# Unreleased
+# v0.350.3
 
-本轮改动针对首次注册失败导致执行器退出，以及运行期可靠性补齐（协议层不变，与 atom-xxljob-admin 3.5.0 配套）：
+运行时可靠性补齐与 Java 3.5.0 行为对齐（协议层不变，与 atom-xxljob-admin 3.5.0 配套）：
 
 - **注册容错与错误可见性**（`admin/xxl_admin.go`）
   - `RegisterExecutor()` 首次注册失败不再 `panic`，只打印 `[xxl-job] initial register executor failed, will retry by heartbeat`，由 `AutoRegisterJobGroup()` 心跳持续重试
@@ -70,7 +70,7 @@
 - HTTP 服务端 3s 读写超时/4MB 请求体/并发 1024（Java 5MB + 空闲 90s + 线程池 200/队列 2000）；`beat-time` 10s vs Java 30s、`timeout` 5s vs 3s
 - 回调队列容量硬编码 1024；`GetParam` 仅支持逗号分隔 `k=v`；部分文案/默认值/`handleMsg` 截断按 rune 等展示差异
 
-> 本次改动尚未提交/打 tag。
+> v0.350.3 发布于 2026-12-31。
 
 # 协议升级到 3.5.0（v0.350.1 ~ v0.350.2，已发布）
 
