@@ -6,7 +6,6 @@ import (
 	"errors"
 	"log"
 	"strings"
-	"sync"
 
 	"github.com/valyala/fasthttp"
 
@@ -16,8 +15,6 @@ import (
 )
 
 type RequestProcess struct {
-	sync.RWMutex
-
 	adminServer *admin.XxlAdminServer
 
 	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（3.5.0 xxl.job.executor.glueenabled），默认 true
@@ -176,5 +173,5 @@ func (r *RequestProcess) RemoveRegisterExecutor() {
 func (r *RequestProcess) RegisterExecutor() {
 	r.adminServer.StartCallback()
 	r.adminServer.RegisterExecutor()
-	go r.adminServer.AutoRegisterJobGroup()
+	r.adminServer.AutoRegisterJobGroup()
 }

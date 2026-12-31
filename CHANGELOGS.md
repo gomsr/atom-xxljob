@@ -39,6 +39,16 @@
   - 回调成功/失败后向对应 joblog 追加 `<br>----------- xxl-job job callback finish.` / `job callback fail.`（新增 `logger.AppendLog`，对应 Java `appendCallbackResult`）
   - 执行日志补齐 `job execute start/end(finish)`、`Param:`、`Result: handleCode=..., handleMsg=...` 行；超时写 `job execute timeout`，panic 记录完整堆栈（`debug.Stack()`）
   - 脚本任务执行日志目录同样按 `logDateTime` 划分（修正跨零点脚本输出路径）
+- **并发与锁加固**（`handler/job_handler.go`，`admin/xxl_admin.go`，`admin/callback.go`，`executor/executor.go`，`xxl_client.go`，`handler/request_process.go`）
+  - 修复 `StartJob` 与 goroutine 退出竞态导致的丢唤醒：`tryExit` 与 `StartJob` 共用 `stateMu`，退出前在锁内复检队列；goroutine 增加兜底 recover 与 `Run` 复位
+  - 取消流程重构：`markCanceled` 只做 `Run=0`/`Gen++`/记录 reason，`finishCancel` 在锁外取消任务、上报 kill 回调并清空积压队列；`/kill` 与 COVER_EARLY 同时从 `QueueMap` 移除队列（对齐 Java `removeJobThread`）
+  - 修复 `Poll` 之后、`setCurrentJob`/`SetCancelFunc` 之前被取消漏上报的窗口：`JobRunParam.canceled` 标记 + `SetCancelFunc` 立即取消 + goroutine 侧 `reportKilled`（`callbackDone` CAS 去重）
+  - `PutJobToQueue` 的 `ParseJob`（脚本文件 I/O）与取消回调移出全局锁；`clearJob` 锁内仅做状态切换与收集，回调在锁外发送
+  - 心跳 goroutine 可停止：新增 `StopRegistry()`，`RemoveRegisterExecutor` 先停心跳再反注册，修复反注册后仍被心跳重新注册和 goroutine 泄漏；`Registry` 读写加锁
+  - 移除 Go 专属 admin 地址健康缓存（`XxlAdminServer.Addresses`/`Address`），改为对齐 Java 依次遍历 admin 地址，成功即返回
+  - 回调 worker 启停同步：`StartCallback`/`StopCallback`/`CallbackAdmin` 用 `callbackMu` 串行化，停机后回调退化为同步投递，修复停机窗口内回调进入无人消费 channel 丢失
+  - `Executor`/`XxlClient` 增加 `closed` 标记，修复 `Close` 早于 `Run` 时端口监听、日志清理线程仍被启动的窗口
+  - 清理无用锁与接口：移除 `RequestProcess` 未使用的 `sync.RWMutex`、移除无调用方的 `JobQueue.StopJob()`，`ScriptHandler` 由 `RWMutex` 改为 `Mutex`，`JobRunParam` 取消函数字段改为非导出（统一走 `SetCancelFunc`/`CancelCurrent`），取消日志同步写入
 - **文档**（`README.md`，`doc/api/README.md`，`test/main.go`）
 
 ## 与 Java 3.5.0 仍未对齐的行为

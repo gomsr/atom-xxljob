@@ -1,6 +1,7 @@
 package executor
 
 import (
+	"errors"
 	"fmt"
 	"github.com/valyala/fasthttp"
 	"net"
@@ -12,6 +13,7 @@ type Executor struct {
 	Port       int
 	httpServer *fasthttp.Server
 	mu         sync.Mutex
+	closed     bool
 	cancel     func() error
 }
 
@@ -89,6 +91,11 @@ func (e *Executor) Run() error {
 		panic(err)
 	}
 	e.mu.Lock()
+	if e.closed {
+		e.mu.Unlock()
+		_ = ln.Close()
+		return errors.New("executor already closed")
+	}
 	e.cancel = func() error {
 		return ln.Close()
 	}
@@ -98,6 +105,7 @@ func (e *Executor) Run() error {
 
 func (e *Executor) Close() error {
 	e.mu.Lock()
+	e.closed = true
 	cancel := e.cancel
 	e.mu.Unlock()
 	if cancel == nil {

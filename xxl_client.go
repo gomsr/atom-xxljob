@@ -2,6 +2,7 @@ package xxl
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/gomsr/atom-xxljob/admin"
@@ -16,6 +17,7 @@ type XxlClient struct {
 	requestHandler   *handler.RequestProcess
 	logRetentionDays int
 	mu               sync.Mutex
+	closed           bool
 	stopLogClean     func()
 }
 
@@ -94,9 +96,22 @@ func GetSharding(ctx context.Context) (shardingIdx, shardingTotal int32) {
 }
 
 func (c *XxlClient) Run() error {
-	c.requestHandler.RegisterExecutor()
-	logger.InitLogPath()
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("xxl client already closed")
+	}
+	c.mu.Unlock()
+
+	logger.InitLogPath()
+	c.requestHandler.RegisterExecutor()
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.requestHandler.RemoveRegisterExecutor()
+		return errors.New("xxl client already closed")
+	}
 	c.stopLogClean = logger.StartLogClean(c.logRetentionDays)
 	c.mu.Unlock()
 	return c.executor.Run()
@@ -104,15 +119,14 @@ func (c *XxlClient) Run() error {
 
 func (c *XxlClient) Close() error {
 	c.mu.Lock()
-	if c.stopLogClean != nil {
-		c.stopLogClean()
-		c.stopLogClean = nil
-	}
+	c.closed = true
+	stop := c.stopLogClean
+	c.stopLogClean = nil
 	c.mu.Unlock()
-	if err := c.executor.Close(); err != nil {
-		return err
+	if stop != nil {
+		stop()
 	}
-	return nil
+	return c.executor.Close()
 }
 
 func (c *XxlClient) RegisterJob(jobName string, function handler.JobHandlerFunc) {

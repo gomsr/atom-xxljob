@@ -34,14 +34,17 @@ type JobQueue struct {
 	GlueUpdatetime  int64
 	ExecutorHandler string
 	ExecuteHandler
-	Run        int32  // 0 stop, 1 run
-	Gen        uint64 // generation bumped on cancel so old goroutines cannot clear a new Run
-	Queue      *queue.Queue
-	Callback   func(int64, int64, error)
-	seenMu     sync.Mutex
-	seen       map[int64]struct{}
-	currentMu  sync.Mutex
-	currentJob *JobRunParam
+	Run            int32  // 0 stop, 1 run
+	Gen            uint64 // generation bumped on start/cancel so old goroutines cannot clear a new Run
+	Queue          *queue.Queue
+	Callback       func(int64, int64, error)
+	CancelCallback func([]*transport.HandleCallbackParam)
+	seenMu         sync.Mutex
+	seen           map[int64]struct{}
+	currentMu      sync.Mutex
+	currentJob     *JobRunParam
+	stateMu        sync.Mutex
+	stopReason     string
 }
 
 // isStale 判断本次 trigger 是否需要重建 JobQueue（对齐 Java ExecutorBizImpl#trigger：
@@ -66,24 +69,32 @@ type JobRunParam struct {
 	ShardIdx              int32
 	ShardTotal            int32
 	ExecutorTimeout       int32 // 任务超时时间（秒），大于 0 时生效（协作式取消）
-	CurrentCancelFunc     context.CancelFunc
 	ExecutorBlockStrategy string
 
-	cancelMu     sync.Mutex
-	callbackDone int32 // 0 未回调，1 已回调（正常/取消回调二选一）
+	cancelMu          sync.Mutex
+	currentCancelFunc context.CancelFunc
+	canceled          bool
+	callbackDone      int32 // 0 未回调，1 已回调（正常/取消回调二选一）
 }
 
-// SetCancelFunc 由 Execute 在创建 context 后登记取消函数。
+// SetCancelFunc 由 Execute 在创建 context 后登记取消函数；
+// 若任务在执行前已被取消，立即触发取消。
 func (rp *JobRunParam) SetCancelFunc(fn context.CancelFunc) {
 	rp.cancelMu.Lock()
-	rp.CurrentCancelFunc = fn
+	if rp.canceled {
+		rp.cancelMu.Unlock()
+		fn()
+		return
+	}
+	rp.currentCancelFunc = fn
 	rp.cancelMu.Unlock()
 }
 
-// CancelCurrent 取消正在运行的任务，返回是否登记了取消函数。
+// CancelCurrent 取消正在运行（或即将运行）的任务，返回是否登记了取消函数。
 func (rp *JobRunParam) CancelCurrent() bool {
 	rp.cancelMu.Lock()
-	fn := rp.CurrentCancelFunc
+	rp.canceled = true
+	fn := rp.currentCancelFunc
 	rp.cancelMu.Unlock()
 	if fn == nil {
 		return false
@@ -92,19 +103,83 @@ func (rp *JobRunParam) CancelCurrent() bool {
 	return true
 }
 
-func (jq *JobQueue) StartJob() {
-	if atomic.CompareAndSwapInt32(&jq.Run, 0, 1) {
-		gen := atomic.AddUint64(&jq.Gen, 1)
-		jq.asyRunJob(gen)
-	}
+// Canceled 任务是否已被取消。
+func (rp *JobRunParam) Canceled() bool {
+	rp.cancelMu.Lock()
+	defer rp.cancelMu.Unlock()
+	return rp.canceled
 }
 
-func (jq *JobQueue) StopJob() bool {
-	return atomic.CompareAndSwapInt32(&jq.Run, 1, 0)
+func (jq *JobQueue) StartJob() {
+	jq.stateMu.Lock()
+	if atomic.LoadInt32(&jq.Run) == 1 {
+		jq.stateMu.Unlock()
+		return
+	}
+	atomic.StoreInt32(&jq.Run, 1)
+	gen := atomic.AddUint64(&jq.Gen, 1)
+	jq.stateMu.Unlock()
+	jq.asyRunJob(gen)
 }
 
 func (jq *JobQueue) isRunningOrHasQueue() bool {
 	return atomic.LoadInt32(&jq.Run) > 0 || (jq.Queue != nil && jq.Queue.HasNext())
+}
+
+func (jq *JobQueue) isCurrent(gen uint64) bool {
+	return atomic.LoadInt32(&jq.Run) == 1 && atomic.LoadUint64(&jq.Gen) == gen
+}
+
+// tryExit 在队列为空时决定是否退出 goroutine；与 StartJob/cancel 共同持 stateMu 串行化，
+// 队列非空时继续循环，避免 PutJobToQueue 与退出竞态导致任务滞留在队列。
+func (jq *JobQueue) tryExit(gen uint64) bool {
+	jq.stateMu.Lock()
+	defer jq.stateMu.Unlock()
+	if atomic.LoadUint64(&jq.Gen) != gen {
+		return true
+	}
+	if jq.Queue.HasNext() {
+		return false
+	}
+	atomic.CompareAndSwapInt32(&jq.Run, 1, 0)
+	return true
+}
+
+// finishRun 保证 goroutine 异常退出时不会把 Run 留在 1。
+func (jq *JobQueue) finishRun(gen uint64) {
+	jq.stateMu.Lock()
+	if atomic.LoadUint64(&jq.Gen) == gen && atomic.LoadInt32(&jq.Run) == 1 {
+		atomic.StoreInt32(&jq.Run, 0)
+	}
+	jq.stateMu.Unlock()
+}
+
+// markCanceled 置停并递进代际，使旧 goroutine 失效；只做状态切换，不触发回调。
+func (jq *JobQueue) markCanceled(reason string) {
+	jq.stateMu.Lock()
+	jq.stopReason = reason
+	atomic.StoreInt32(&jq.Run, 0)
+	atomic.AddUint64(&jq.Gen, 1)
+	jq.stateMu.Unlock()
+}
+
+func (jq *JobQueue) stopReasonValue() string {
+	jq.stateMu.Lock()
+	defer jq.stateMu.Unlock()
+	return jq.stopReason
+}
+
+// reportKilled 上报被取消但已被 goroutine 取出的任务（与 finishCancel 通过 callbackDone 去重）。
+func (jq *JobQueue) reportKilled(rp *JobRunParam) {
+	if jq.CancelCallback == nil || !atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
+		return
+	}
+	jq.CancelCallback([]*transport.HandleCallbackParam{{
+		LogId:       rp.LogId,
+		LogDateTime: rp.LogDateTime,
+		Code:        http.StatusInternalServerError,
+		Msg:         truncateHandleMsg(jq.stopReasonValue() + " [job running, killed]"),
+	}})
 }
 
 func (jq *JobQueue) getCurrentJob() *JobRunParam {
@@ -146,12 +221,12 @@ func (jq *JobQueue) clearSeen() {
 
 func (jq *JobQueue) asyRunJob(gen uint64) {
 	go func() {
-		// StopJob must run last, even if Destroy panics.
+		// 最外层：兜底 recover 并确保 Run 不会卡在 1
 		defer func() {
-			// Only the goroutine of the current generation may clear Run.
-			if atomic.LoadUint64(&jq.Gen) == gen {
-				jq.StopJob()
+			if rec := recover(); rec != nil {
+				log.Printf("[xxl-job] job queue goroutine panic: %v", rec)
 			}
+			jq.finishRun(gen)
 		}()
 		defer func() {
 			if lh, ok := jq.ExecuteHandler.(LifecycleHandler); ok {
@@ -161,16 +236,30 @@ func (jq *JobQueue) asyRunJob(gen uint64) {
 		if lh, ok := jq.ExecuteHandler.(LifecycleHandler); ok {
 			safeLifecycle(lh.Init, "init")
 		}
-		for atomic.LoadInt32(&jq.Run) == 1 && atomic.LoadUint64(&jq.Gen) == gen {
+		for {
+			if !jq.isCurrent(gen) {
+				return
+			}
 			has, node := jq.Queue.Poll()
 			if !has {
-				return
+				if jq.tryExit(gen) {
+					return
+				}
+				continue
 			}
 			rp := node.(*JobRunParam)
 			jq.unmarkSeen(rp.LogId)
+			if !jq.isCurrent(gen) {
+				jq.reportKilled(rp)
+				return
+			}
 			jq.setCurrentJob(rp)
+			if !jq.isCurrent(gen) || rp.Canceled() {
+				jq.reportKilled(rp)
+				return
+			}
 			runErr := jq.Execute(jq.JobId, jq.GlueType, rp)
-			// cancelJob may have already reported the kill callback.
+			// cancel 可能已上报 kill 回调
 			if atomic.CompareAndSwapInt32(&rp.callbackDone, 0, 1) {
 				jq.Callback(rp.LogId, rp.LogDateTime, runErr)
 			}
@@ -286,116 +375,156 @@ func (j *JobHandler) WaitIdle(timeout time.Duration) bool {
 	}
 }
 
-func (j *JobHandler) PutJobToQueue(trigger *transport.TriggerParam) error {
-	j.Lock()
-	defer j.Unlock()
-
-	qu, has := j.QueueMap[trigger.JobId]
-	if has && qu.isStale(trigger) {
-		j.cancelQueue(qu, trigger.JobId, "change jobhandler or glue type, and terminate the old job thread.")
-		delete(j.QueueMap, trigger.JobId)
-		has = false
+func (j *JobHandler) resolveHandler(trigger *transport.TriggerParam) (ExecuteHandler, error) {
+	if trigger.ExecutorHandler != "" {
+		j.RLock()
+		fun, ok := j.jobMap[trigger.ExecutorHandler]
+		initFn := j.initFuncs[trigger.ExecutorHandler]
+		destroyFn := j.destroyFuncs[trigger.ExecutorHandler]
+		j.RUnlock()
+		if !ok {
+			return nil, errors.New("bean job handler not found")
+		}
+		return &BeanHandler{RunFunc: fun, InitFunc: initFn, DestroyFunc: destroyFn}, nil
 	}
-	if !has {
+	return &ScriptHandler{}, nil
+}
+
+func (j *JobHandler) PutJobToQueue(trigger *transport.TriggerParam) error {
+	for {
+		j.RLock()
+		cur := j.QueueMap[trigger.JobId]
+		j.RUnlock()
+
+		// stale：先在锁外解析出需重建的旧队列，锁内取消并从 map 移除
+		if cur != nil && cur.isStale(trigger) {
+			j.Lock()
+			if current, ok := j.QueueMap[trigger.JobId]; ok && current == cur && current.isStale(trigger) {
+				reason := "change jobhandler or glue type, and terminate the old job thread."
+				current.markCanceled(reason)
+				delete(j.QueueMap, trigger.JobId)
+				j.Unlock()
+				j.finishCancel(current, trigger.JobId, reason)
+				continue
+			}
+			j.Unlock()
+			continue
+		}
+
+		var handler ExecuteHandler
+		var err error
+		if cur != nil {
+			handler = cur.ExecuteHandler
+		} else if handler, err = j.resolveHandler(trigger); err != nil {
+			return err
+		}
+
+		// ParseJob 可能涉及脚本文件 I/O，放在全局锁外执行
+		rp, err := handler.ParseJob(trigger)
+		if err != nil {
+			return err
+		}
+
+		j.Lock()
+		current, ok := j.QueueMap[trigger.JobId]
+		if ok && current.isStale(trigger) {
+			reason := "change jobhandler or glue type, and terminate the old job thread."
+			current.markCanceled(reason)
+			delete(j.QueueMap, trigger.JobId)
+			j.Unlock()
+			j.finishCancel(current, trigger.JobId, reason)
+			continue
+		}
+		if ok {
+			if err := current.markSeen(rp.LogId); err != nil {
+				j.Unlock()
+				return err
+			}
+			if err := current.Queue.Put(rp); err != nil {
+				current.unmarkSeen(rp.LogId)
+				j.Unlock()
+				return err
+			}
+			current.StartJob()
+			j.Unlock()
+			return nil
+		}
+		if trigger.ExecutorHandler != "" {
+			if _, exists := j.jobMap[trigger.ExecutorHandler]; !exists {
+				j.Unlock()
+				return errors.New("bean job handler not found")
+			}
+		}
 		jobQueue := &JobQueue{
 			GlueType:        trigger.GlueType,
 			GlueUpdatetime:  trigger.GlueUpdatetime,
 			ExecutorHandler: trigger.ExecutorHandler,
 			JobId:           trigger.JobId,
+			ExecuteHandler:  handler,
+			Queue:           queue.NewQueue(),
 			Callback:        j.CallbackFunc,
+			CancelCallback:  j.CancelCallbackFunc,
 		}
-		if trigger.ExecutorHandler != "" {
-			fun, ok := j.jobMap[trigger.ExecutorHandler]
-			if !ok {
-				return errors.New("bean job handler not found")
-			}
-			jobQueue.ExecuteHandler = &BeanHandler{
-				RunFunc:     fun,
-				InitFunc:    j.initFuncs[trigger.ExecutorHandler],
-				DestroyFunc: j.destroyFuncs[trigger.ExecutorHandler],
-			}
-		} else {
-			jobQueue.ExecuteHandler = &ScriptHandler{}
-		}
-		runParam, err := jobQueue.ParseJob(trigger)
-		if err != nil {
+		if err := jobQueue.markSeen(rp.LogId); err != nil {
+			j.Unlock()
 			return err
 		}
-		if err := jobQueue.markSeen(runParam.LogId); err != nil {
-			return err
-		}
-		jobQueue.Queue = queue.NewQueue()
-		if err := jobQueue.Queue.Put(runParam); err != nil {
+		if err := jobQueue.Queue.Put(rp); err != nil {
+			j.Unlock()
 			return err
 		}
 		j.QueueMap[trigger.JobId] = jobQueue
 		jobQueue.StartJob()
+		j.Unlock()
 		return nil
 	}
-
-	runParam, err := qu.ParseJob(trigger)
-	if err != nil {
-		return err
-	}
-	if err := qu.markSeen(runParam.LogId); err != nil {
-		return err
-	}
-	if err := qu.Queue.Put(runParam); err != nil {
-		qu.unmarkSeen(runParam.LogId)
-		return err
-	}
-	qu.StartJob()
-	return nil
 }
 
 func (j *JobHandler) cancelJob(jobId int32, reason string) {
-	j.RLock()
+	j.Lock()
 	qu, has := j.QueueMap[jobId]
-	j.RUnlock()
 	if has {
-		j.cancelQueue(qu, jobId, reason)
+		qu.markCanceled(reason)
+		delete(j.QueueMap, jobId)
 	}
-}
-
-// cancelQueue stops qu and reports failed callbacks for both the running job and
-// all queued items, mirroring Java JobThread.run / XxlJobExecutor.removeJobThread.
-func (j *JobHandler) cancelQueue(qu *JobQueue, jobId int32, reason string) {
-	log.Print("job be canceled, id:", jobId, ", reason:", reason)
-	if !qu.StopJob() {
+	j.Unlock()
+	if !has {
 		return
 	}
-	// Invalidate the old goroutine so it cannot clear a newly started Run.
-	atomic.AddUint64(&qu.Gen, 1)
+	j.finishCancel(qu, jobId, reason)
+}
 
+// finishCancel 取消当前任务并上报 kill 回调、清空积压队列；不持有 JobHandler 锁。
+func (j *JobHandler) finishCancel(qu *JobQueue, jobId int32, reason string) {
+	log.Print("job be canceled, id:", jobId, ", reason:", reason)
 	cur := qu.getCurrentJob()
-	if cur != nil {
-		if cur.CancelCurrent() {
-			go func() {
-				jobParam := make(map[string]map[string]interface{})
-				logParam := make(map[string]interface{})
-				logParam["logId"] = cur.LogId
-				logParam["logDateTime"] = cur.LogDateTime
-				logParam["jobId"] = jobId
-				logParam["jobName"] = cur.JobName
-				logParam["jobFunc"] = cur.JobTag
-				jobParam["logParam"] = logParam
-				ctx := context.WithValue(context.Background(), "jobParam", jobParam)
-				logger.Info(ctx, "job canceled by admin!", reason)
-			}()
-		}
-		if j.CancelCallbackFunc != nil && atomic.CompareAndSwapInt32(&cur.callbackDone, 0, 1) {
-			j.CancelCallbackFunc([]*transport.HandleCallbackParam{{
-				LogId:       cur.LogId,
-				LogDateTime: cur.LogDateTime,
-				Code:        http.StatusInternalServerError,
-				Msg:         truncateHandleMsg(reason + " [job running, killed]"),
-			}})
+	if cur != nil && atomic.LoadInt32(&cur.callbackDone) == 0 {
+		cur.CancelCurrent()
+		if atomic.CompareAndSwapInt32(&cur.callbackDone, 0, 1) {
+			jobParam := make(map[string]map[string]interface{})
+			logParam := make(map[string]interface{})
+			logParam["logId"] = cur.LogId
+			logParam["logDateTime"] = cur.LogDateTime
+			logParam["jobId"] = jobId
+			logParam["jobName"] = cur.JobName
+			logParam["jobFunc"] = cur.JobTag
+			jobParam["logParam"] = logParam
+			ctx := context.WithValue(context.Background(), "jobParam", jobParam)
+			logger.Info(ctx, "job canceled by admin!", reason)
+			if qu.CancelCallback != nil {
+				qu.CancelCallback([]*transport.HandleCallbackParam{{
+					LogId:       cur.LogId,
+					LogDateTime: cur.LogDateTime,
+					Code:        http.StatusInternalServerError,
+					Msg:         truncateHandleMsg(reason + " [job running, killed]"),
+				}})
+			}
 		}
 	}
 
 	items := qu.Queue.Drain()
 	qu.clearSeen()
-	if len(items) == 0 || j.CancelCallbackFunc == nil {
+	if len(items) == 0 || qu.CancelCallback == nil {
 		return
 	}
 	cbs := make([]*transport.HandleCallbackParam, 0, len(items))
@@ -408,7 +537,7 @@ func (j *JobHandler) cancelQueue(qu *JobQueue, jobId int32, reason string) {
 			Msg:         truncateHandleMsg(reason + " [job not executed, in the job queue, killed.]"),
 		})
 	}
-	j.CancelCallbackFunc(cbs)
+	qu.CancelCallback(cbs)
 }
 
 func truncateHandleMsg(msg string) string {
@@ -420,13 +549,26 @@ func truncateHandleMsg(msg string) string {
 }
 
 func (j *JobHandler) clearJob() {
+	type canceledQueue struct {
+		id     int32
+		qu     *JobQueue
+		reason string
+	}
+	reason := "web container destroy and kill the job."
+	var list []canceledQueue
+
 	j.Lock()
-	defer j.Unlock()
 	for id, qu := range j.QueueMap {
-		j.cancelQueue(qu, id, "web container destroy and kill the job.")
+		qu.markCanceled(reason)
+		list = append(list, canceledQueue{id, qu, reason})
 		delete(j.QueueMap, id)
 	}
 	j.jobMap = map[string]JobHandlerFunc{}
 	j.initFuncs = map[string]func(){}
 	j.destroyFuncs = map[string]func(){}
+	j.Unlock()
+
+	for _, c := range list {
+		j.finishCancel(c.qu, c.id, c.reason)
+	}
 }

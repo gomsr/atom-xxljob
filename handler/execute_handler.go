@@ -43,7 +43,7 @@ type ExecuteHandler interface {
 }
 
 type ScriptHandler struct {
-	sync.RWMutex
+	sync.Mutex
 }
 
 // ParseJob 根据trigger参数获取JobRun参数

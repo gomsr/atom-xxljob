@@ -26,9 +26,15 @@ var callbackLogPath = constants.CallbackLogPath
 // worker, mirroring Java TriggerCallbackThreadHelper.
 func (s *XxlAdminServer) StartCallback() {
 	s.callbackOnce.Do(func() {
+		s.callbackMu.Lock()
+		if s.callbackStopped {
+			s.callbackMu.Unlock()
+			return
+		}
 		s.callbackCh = make(chan *transport.HandleCallbackParam, 1024)
 		s.callbackStop = make(chan struct{})
 		s.callbackWg.Add(2)
+		s.callbackMu.Unlock()
 		go s.callbackWorker()
 		go s.retryCallbackWorker()
 	})
@@ -36,12 +42,14 @@ func (s *XxlAdminServer) StartCallback() {
 
 // StopCallback drains queued callbacks and stops the retry worker.
 func (s *XxlAdminServer) StopCallback() {
-	if s.callbackStop == nil {
-		return
+	s.callbackMu.Lock()
+	if !s.callbackStopped {
+		s.callbackStopped = true
+		if s.callbackStop != nil {
+			close(s.callbackStop)
+		}
 	}
-	s.stopCallbackOnce.Do(func() {
-		close(s.callbackStop)
-	})
+	s.callbackMu.Unlock()
 	s.callbackWg.Wait()
 }
 
@@ -50,17 +58,24 @@ func (s *XxlAdminServer) CallbackAdmin(callbackParam []*transport.HandleCallback
 	if len(callbackParam) == 0 {
 		return
 	}
-	if s.callbackCh == nil {
+	s.callbackMu.RLock()
+	if s.callbackCh == nil || s.callbackStopped {
+		s.callbackMu.RUnlock()
 		s.doCallback(callbackParam)
 		return
 	}
+	// Queue full: send synchronously, mirroring Java MessageQueue.produce failure.
+	var overflow []*transport.HandleCallbackParam
 	for _, cb := range callbackParam {
 		select {
 		case s.callbackCh <- cb:
 		default:
-			// Queue full: send synchronously, mirroring Java MessageQueue.produce failure.
-			s.doCallback([]*transport.HandleCallbackParam{cb})
+			overflow = append(overflow, cb)
 		}
+	}
+	s.callbackMu.RUnlock()
+	if len(overflow) > 0 {
+		s.doCallback(overflow)
 	}
 }
 
