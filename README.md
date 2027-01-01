@@ -61,20 +61,22 @@ func HelloWorld(ctx context.Context) error {
 
 ## 配置项
 
-| 字段 | 说明 | 默认值 |
-|---|---|---|
-| `admin-addr` | admin 地址列表，需含 `/xxl-job-admin` 上下文路径；多个地址容灾轮询 | `http://xxljob-admin-dev:8080/xxl-job-admin` |
-| `access-token` | 通信令牌（3.5.0 按分组校验：须与 admin「执行器管理」中该分组配置的 access_token 一致，请求头 `XXL-JOB-ACCESS-TOKEN`） | 空 |
-| `app-name` | 执行器名称，与 admin「执行器管理」的 AppName 一致（3.5.0 同时作为请求头 `XXL-JOB-APPNAME` 参与鉴权） | `go-default-executor` |
-| `port` | 执行器内嵌 HTTP 服务端口（admin 调度/回调使用） | `9998` |
-| `timeout` | 调用 admin 接口的超时时间 | `5s` |
-| `beat-time` | 向 admin 心跳续约间隔，必须小于 30s（admin 心跳超时 30s） | `10s` |
-| `log-level` | 日志级别 | — |
-| `glue-enabled` | 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 `xxl.job.executor.glueenabled`）；关闭后 GLUE 任务在 trigger 阶段直接失败，安全场景建议关闭 | `true` |
-| `log-retention-days` | 执行器本地日志保留天数（对应 3.5.0 `xxl.job.executor.log-retention-days`）；小于 3 不清理；留空使用默认值，显式配置 `0` 或负数可关闭清理 | `30` |
-| `ignore-docker-default-ip` | 自动探测本机 IP 时是否忽略 docker 网段（`172.*`）；容器同时挂 docker bridge 与 weave/overlay 网卡时可开启，优先上报非 docker 网段地址，全部命中时才兜底返回 172.x | `false` |
+| 字段 | 说明 | 环境变量 | 默认值 |
+|---|---|---|---|
+| `admin-addr` | admin 地址列表，需含 `/xxl-job-admin` 上下文路径；多个地址容灾轮询；仅支持在 YAML 中用 `${XXL_JOB_ADMIN_ADDR}` 展开 | `XXL_JOB_ADMIN_ADDR`（YAML 展开） | `http://xxljob-admin-dev:8080/xxl-job-admin` |
+| `access-token` | 通信令牌（3.5.0 按分组校验：须与 admin「执行器管理」中该分组配置的 access_token 一致，请求头 `XXL-JOB-ACCESS-TOKEN`） | `XXL_JOB_ACCESS_TOKEN` | 空 |
+| `app-name` | 执行器名称，与 admin「执行器管理」的 AppName 一致（3.5.0 同时作为请求头 `XXL-JOB-APPNAME` 参与鉴权） | `XXL_JOB_APP_NAME` | `go-default-executor` |
+| `port` | 执行器内嵌 HTTP 服务端口（admin 调度/回调使用） | `XXL_JOB_PORT` | `9998` |
+| `timeout` | 调用 admin 接口的超时时间 | `XXL_JOB_TIMEOUT` | `5s` |
+| `beat-time` | 向 admin 心跳续约间隔，必须小于 30s（admin 心跳超时 30s） | `XXL_JOB_BEAT_TIME` | `10s` |
+| `log-level` | 日志级别 | `XXL_JOB_LOG_LEVEL` | — |
+| `glue-enabled` | 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 `xxl.job.executor.glueenabled`）；关闭后 GLUE 任务在 trigger 阶段直接失败，需显式开启 | `XXL_JOB_GLUE_ENABLED` | `false` |
+| `log-retention-days` | 执行器本地日志保留天数（对应 3.5.0 `xxl.job.executor.log-retention-days`）；`0` 或留空使用默认值 30，负数表示永不清理，正数按配置天数清理 | `XXL_JOB_LOG_RETENTION_DAYS` | `30` |
+| `ignore-docker-default-ip` | 自动探测本机 IP 时是否忽略 docker 网段（`172.*`）；容器同时挂 docker bridge 与 weave/overlay 网卡时可开启，优先上报非 docker 网段地址，全部命中时才兜底返回 172.x | `XXL_JOB_IGNORE_DOCKER_IP` | `false` |
 
-配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载（配合 `conf.UseEnv()` 支持 `${ENV}` 展开）。
+配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载。
+
+除 `admin-addr`（切片类型，不支持 `env=` 标签）外，其余字段均通过 go-zero 的 `env=` 标签读取环境变量：**环境变量非空时按字段类型解析并覆盖配置；未设置或为空时读 YAML 对应字段，YAML 也没写则保持默认值（或 Go 零值），不会报类型错误**。因此这些字段**不要在 YAML 里写 `${ENV}` 占位符**（env 未设时 `conf.UseEnv()` 会把占位符展开为空，bool / int / duration 字段会报 `type mismatch`），直接设置上表里的环境变量即可；`admin-addr` 仍可配合 `conf.UseEnv()` 在 YAML 中使用 `${XXL_JOB_ADMIN_ADDR}`。
 
 ## 注册进阶用法
 

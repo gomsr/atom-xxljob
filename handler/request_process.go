@@ -17,7 +17,7 @@ import (
 type RequestProcess struct {
 	adminServer *admin.XxlAdminServer
 
-	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（3.5.0 xxl.job.executor.glueenabled），默认 true
+	// GlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（3.5.0 xxl.job.executor.glueenabled），默认 false
 	GlueEnabled bool
 
 	JobHandler *JobHandler
@@ -29,7 +29,6 @@ func NewRequestProcess(adminServer *admin.XxlAdminServer, handler *HttpRequestHa
 	requestHandler := &RequestProcess{
 		adminServer: adminServer,
 		ReqHandler:  handler,
-		GlueEnabled: true,
 	}
 	jobHandler := &JobHandler{
 		QueueMap:           make(map[int32]*JobQueue),

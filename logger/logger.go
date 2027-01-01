@@ -162,11 +162,12 @@ func AppendLog(logDateTime, logId int64, content string) {
 }
 
 // StartLogClean starts a daily cleanup of expired log directories (mirroring
-// Java JobLogFileCleanThreadHelper). Effective only when retentionDays >= 3.
+// Java JobLogFileCleanThreadHelper). Effective only when retentionDays > 0;
+// 0 or negative disables cleanup.
 // Like CyclicThread, the first cleanup runs immediately at startup, then aligns
 // to interval boundaries. The returned function stops the cleanup goroutine.
 func StartLogClean(retentionDays int) func() {
-	if retentionDays < 3 {
+	if retentionDays <= 0 {
 		return func() {}
 	}
 	stop := make(chan struct{})

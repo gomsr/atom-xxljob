@@ -27,7 +27,7 @@ func NewXxlClient(config configx.ClientConfig) *XxlClient {
 		config.AppName,
 		config.Port,
 	)
-	executor.SetIgnoreDockerDefaultIP(config.IgnoreDockerDefaultIP)
+	executor.SetIgnoreDockerIP(config.IgnoreDockerIP)
 
 	adminServer := admin.NewAdminServer(
 		config.AdminAddr,
@@ -42,17 +42,15 @@ func NewXxlClient(config configx.ClientConfig) *XxlClient {
 	}
 
 	requestHandler = handler.NewRequestProcess(adminServer, &handler.HttpRequestHandler{})
-	// GLUE 开关：默认 true；config 显式传 false 时拒绝非 BEAN 任务（3.5.0 glueenabled）
-	if config.GlueEnabled != nil {
-		requestHandler.GlueEnabled = *config.GlueEnabled
-	}
+	// GLUE 开关：默认 false；config 显式传 true 时允许非 BEAN 任务（3.5.0 glueenabled）
+	requestHandler.GlueEnabled = config.GlueEnabled
 	httpServer := executor2.NewHttpServer(requestHandler.RequestProcess)
 	executor.SetServer(httpServer)
 
 	return &XxlClient{
 		requestHandler:   requestHandler,
 		executor:         executor,
-		logRetentionDays: *config.LogRetentionDays,
+		logRetentionDays: config.LogRetentionDays,
 	}
 }
 

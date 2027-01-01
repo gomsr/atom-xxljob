@@ -11,7 +11,7 @@ import (
 type Executor struct {
 	AppName               string
 	Port                  int
-	IgnoreDockerDefaultIP bool // 自动探测 IP 时是否忽略 docker 网段（172.*）
+	IgnoreDockerIP bool // 自动探测 IP 时是否忽略 docker 网段（172.*）
 	httpServer            *fasthttp.Server
 	mu                    sync.Mutex
 	closed                bool
@@ -25,9 +25,9 @@ func NewExecutor(appName string, port int) *Executor {
 	}
 }
 
-// SetIgnoreDockerDefaultIP 设置自动探测 IP 时是否忽略 docker 网段（172.*）。
-func (e *Executor) SetIgnoreDockerDefaultIP(ignore bool) {
-	e.IgnoreDockerDefaultIP = ignore
+// SetIgnoreDockerIP 设置自动探测 IP 时是否忽略 docker 网段（172.*）。
+func (e *Executor) SetIgnoreDockerIP(ignore bool) {
+	e.IgnoreDockerIP = ignore
 }
 
 func (e *Executor) SetServer(srv *fasthttp.Server) {
@@ -35,7 +35,7 @@ func (e *Executor) SetServer(srv *fasthttp.Server) {
 }
 
 func (e *Executor) GetRegisterAddr() string {
-	return fmt.Sprintf("http://%s:%d/", getIp(e.IgnoreDockerDefaultIP), e.Port)
+	return fmt.Sprintf("http://%s:%d/", getIp(e.IgnoreDockerIP), e.Port)
 }
 
 func getLocalIP() string {
@@ -70,9 +70,9 @@ func getIPFromInterface(interfaceName string) string {
 	}
 }
 
-// getIp 返回本机非回环 IPv4。ignoreDockerDefaultIP=false 时返回遍历到的第一个地址（原行为）；
+// getIp 返回本机非回环 IPv4。ignoreDockerIP=false 时返回遍历到的第一个地址（原行为）；
 // 为 true 时优先返回非 docker 网段（172.*）的地址，只有全部命中时才兜底返回 docker 网段地址。
-func getIp(ignoreDockerDefaultIP bool) string {
+func getIp(ignoreDockerIP bool) string {
 	netInterfaces, err := net.Interfaces()
 	if err != nil {
 		panic(err)
@@ -91,7 +91,7 @@ func getIp(ignoreDockerDefaultIP bool) string {
 			if !ok || ipnet.IP.IsLoopback() || ipnet.IP.To4() == nil {
 				continue
 			}
-			if !ignoreDockerDefaultIP || !isDockerIP(ipnet.IP) {
+			if !ignoreDockerIP || !isDockerIP(ipnet.IP) {
 				return ipnet.IP.String()
 			}
 			if fallback == "" {

@@ -6,15 +6,16 @@ type Option func(*ClientConfig)
 
 func NewClientOptions(opts ...Option) ClientConfig {
 	options := ClientConfig{
-		AdminAddr:   []string{DefaultAdminAddr},
-		AccessToken: "",
-		AppName:     DefaultAppName,
-		Port:        DefaultPort,
-		Timeout:     DefaultTimeout,
-		BeatTime:    DefaultBeatTime,
+		AdminAddr:        []string{DefaultAdminAddr},
+		AccessToken:      "",
+		AppName:          DefaultAppName,
+		Port:             DefaultPort,
+		Timeout:          DefaultTimeout,
+		BeatTime:         DefaultBeatTime,
+		LogRetentionDays: DefaultLogRetentionDays,
+		GlueEnabled:      DefaultGlueEnabled,
+		IgnoreDockerIP:   DefaultIgnoreDockerIP,
 	}
-	retention := DefaultLogRetentionDays
-	options.LogRetentionDays = &retention
 	for _, o := range opts {
 		o(&options)
 	}
@@ -69,23 +70,23 @@ func WithLogLevel(level int) Option {
 	}
 }
 
-// WithGlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（默认 true，安全场景可关闭）
+// WithGlueEnabled 是否允许执行非 BEAN 的 GLUE 任务（默认 false，需显式开启）
 func WithGlueEnabled(enabled bool) Option {
 	return func(o *ClientConfig) {
-		o.GlueEnabled = &enabled
+		o.GlueEnabled = enabled
 	}
 }
 
-// WithLogRetentionDays 执行器本地日志保留天数（小于 3 不清理，传 0 可关闭）
+// WithLogRetentionDays 执行器本地日志保留天数（0 使用默认 30，负数表示永不清理，正数按配置天数清理）
 func WithLogRetentionDays(days int) Option {
 	return func(o *ClientConfig) {
-		o.LogRetentionDays = &days
+		o.LogRetentionDays = days
 	}
 }
 
-// WithIgnoreDockerDefaultIP 自动探测本机 IP 时是否忽略 docker 网段（172.*）
-func WithIgnoreDockerDefaultIP(ignore bool) Option {
+// WithIgnoreDockerIP 自动探测本机 IP 时是否忽略 docker 网段（172.*）
+func WithIgnoreDockerIP(ignore bool) Option {
 	return func(o *ClientConfig) {
-		o.IgnoreDockerDefaultIP = ignore
+		o.IgnoreDockerIP = ignore
 	}
 }
