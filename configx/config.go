@@ -43,6 +43,11 @@ type ClientConfig struct {
 	// LogRetentionDays 执行器本地日志保留天数（对应 3.5.0 xxl.job.executor.log-retention-days，小于 3 不清理）。
 	// nil 时使用默认值 30；显式配置 0 或负数可关闭清理。
 	LogRetentionDays *int `mapstructure:"log-retention-days" json:"log-retention-days,optional" yaml:"log-retention-days"`
+	// IgnoreDockerDefaultIP 自动探测本机 IP 时是否忽略 docker 默认网段（172.16.0.0/12）。
+	// 容器同时挂 docker bridge（172.x）与 weave/overlay（10.x）两张网卡时，
+	// 开启后会优先上报非 docker 网段的地址（如 weave 的 10.x）；全部命中时才兜底返回 172.x。
+	// 默认 false，行为与原逻辑一致（返回遍历到的第一个非回环 IPv4）。
+	IgnoreDockerDefaultIP bool `mapstructure:"ignore-docker-default-ip" json:"ignore-docker-default-ip,optional" yaml:"ignore-docker-default-ip"`
 }
 
 // WithDefaults 归一化配置并补齐默认值。

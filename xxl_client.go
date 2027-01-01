@@ -27,6 +27,7 @@ func NewXxlClient(config configx.ClientConfig) *XxlClient {
 		config.AppName,
 		config.Port,
 	)
+	executor.SetIgnoreDockerDefaultIP(config.IgnoreDockerDefaultIP)
 
 	adminServer := admin.NewAdminServer(
 		config.AdminAddr,

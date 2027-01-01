@@ -1,3 +1,12 @@
+# v0.350.4
+
+- **执行器上报 IP 探测支持跳过 docker 网段**（`executor/executor.go`，`configx/config.go`，`configx/options.go`，`xxl_client.go`）
+  - 新增配置 `ignore-docker-default-ip`（默认 `false`，可不设置）与 `WithIgnoreDockerDefaultIP`，透传到 `Executor.SetIgnoreDockerDefaultIP`
+  - 开启后 `getIp()` 优先返回非 docker 默认网段（`172.16.0.0/12`，覆盖 172.17.x 及自定义 172.18.x/172.20.x 等）的地址，全部命中时才兜底返回 172.x；关闭时保持原行为（返回遍历到的第一个非回环 IPv4）
+  - 适用场景：容器同时挂 docker bridge（172.x）与 weave/overlay（10.x）两张网卡时，避免执行器上报 172.x 导致跨机 admin 无法回连
+
+> v0.350.4 发布于 2027-01-01。
+
 # v0.350.3
 
 运行时可靠性补齐与 Java 3.5.0 行为对齐（协议层不变，与 atom-xxljob-admin 3.5.0 配套）：
