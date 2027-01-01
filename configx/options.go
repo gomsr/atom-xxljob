@@ -83,7 +83,7 @@ func WithLogRetentionDays(days int) Option {
 	}
 }
 
-// WithIgnoreDockerDefaultIP 自动探测本机 IP 时是否忽略 docker 默认网段（172.16.0.0/12）
+// WithIgnoreDockerDefaultIP 自动探测本机 IP 时是否忽略 docker 网段（172.*）
 func WithIgnoreDockerDefaultIP(ignore bool) Option {
 	return func(o *ClientConfig) {
 		o.IgnoreDockerDefaultIP = ignore

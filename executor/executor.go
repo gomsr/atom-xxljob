@@ -11,7 +11,7 @@ import (
 type Executor struct {
 	AppName               string
 	Port                  int
-	IgnoreDockerDefaultIP bool // 自动探测 IP 时是否忽略 docker 默认网段（172.16.0.0/12）
+	IgnoreDockerDefaultIP bool // 自动探测 IP 时是否忽略 docker 网段（172.*）
 	httpServer            *fasthttp.Server
 	mu                    sync.Mutex
 	closed                bool
@@ -25,7 +25,7 @@ func NewExecutor(appName string, port int) *Executor {
 	}
 }
 
-// SetIgnoreDockerDefaultIP 设置自动探测 IP 时是否忽略 docker 默认网段（172.16.0.0/12）。
+// SetIgnoreDockerDefaultIP 设置自动探测 IP 时是否忽略 docker 网段（172.*）。
 func (e *Executor) SetIgnoreDockerDefaultIP(ignore bool) {
 	e.IgnoreDockerDefaultIP = ignore
 }
@@ -71,7 +71,7 @@ func getIPFromInterface(interfaceName string) string {
 }
 
 // getIp 返回本机非回环 IPv4。ignoreDockerDefaultIP=false 时返回遍历到的第一个地址（原行为）；
-// 为 true 时优先返回非 docker 网段（172.16.0.0/12）的地址，只有全部命中时才兜底返回 docker 网段地址。
+// 为 true 时优先返回非 docker 网段（172.*）的地址，只有全部命中时才兜底返回 docker 网段地址。
 func getIp(ignoreDockerDefaultIP bool) string {
 	netInterfaces, err := net.Interfaces()
 	if err != nil {
@@ -91,7 +91,7 @@ func getIp(ignoreDockerDefaultIP bool) string {
 			if !ok || ipnet.IP.IsLoopback() || ipnet.IP.To4() == nil {
 				continue
 			}
-			if !ignoreDockerDefaultIP || !isDockerPrivateIP(ipnet.IP) {
+			if !ignoreDockerDefaultIP || !isDockerIP(ipnet.IP) {
 				return ipnet.IP.String()
 			}
 			if fallback == "" {
@@ -106,14 +106,13 @@ func getIp(ignoreDockerDefaultIP bool) string {
 	panic("Unable to determine local IP address (non loopback). Exiting.")
 }
 
-// isDockerPrivateIP 判断是否为 docker 默认/自定义 bridge 网段（RFC 1918 的 172.16.0.0/12）。
-// 覆盖 docker 默认 172.17.x 以及自定义 172.18.x / 172.20.x 等。
-func isDockerPrivateIP(ip net.IP) bool {
+// isDockerIP 判断是否为 docker 网段（172.*）。
+func isDockerIP(ip net.IP) bool {
 	v4 := ip.To4()
 	if v4 == nil {
 		return false
 	}
-	return v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31
+	return v4[0] == 172
 }
 
 // Run 监听端口并阻塞提供 HTTP 服务；监听失败返回 error（不再 panic）。

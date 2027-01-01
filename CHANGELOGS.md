@@ -1,3 +1,11 @@
+# v0.350.5
+
+- **修正 `ignore-docker-default-ip` 判定范围**（`executor/executor.go`）
+  - `isDockerIP` 改为按 `172.*`（`172.0.0.0/8`）判定 docker IP，不再只覆盖 `172.16.0.0/12`
+  - 同步更新 `configx` 注释与 `README.md` 配置说明
+
+> v0.350.5 发布于 2027-01-01。
+
 # v0.350.4
 
 - **执行器上报 IP 探测支持跳过 docker 网段**（`executor/executor.go`，`configx/config.go`，`configx/options.go`，`xxl_client.go`）

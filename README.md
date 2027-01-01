@@ -72,7 +72,7 @@ func HelloWorld(ctx context.Context) error {
 | `log-level` | 日志级别 | — |
 | `glue-enabled` | 是否允许执行非 BEAN 的 GLUE 任务（对应 3.5.0 `xxl.job.executor.glueenabled`）；关闭后 GLUE 任务在 trigger 阶段直接失败，安全场景建议关闭 | `true` |
 | `log-retention-days` | 执行器本地日志保留天数（对应 3.5.0 `xxl.job.executor.log-retention-days`）；小于 3 不清理；留空使用默认值，显式配置 `0` 或负数可关闭清理 | `30` |
-| `ignore-docker-default-ip` | 自动探测本机 IP 时是否忽略 docker 默认网段（`172.16.0.0/12`）；容器同时挂 docker bridge 与 weave/overlay 网卡时可开启，优先上报非 docker 网段地址，全部命中时才兜底返回 172.x | `false` |
+| `ignore-docker-default-ip` | 自动探测本机 IP 时是否忽略 docker 网段（`172.*`）；容器同时挂 docker bridge 与 weave/overlay 网卡时可开启，优先上报非 docker 网段地址，全部命中时才兜底返回 172.x | `false` |
 
 配置归一化由 `ClientConfig.WithDefaults()` 完成，未配置项自动补默认值。`ClientConfig` 的 yaml tag 为 kebab-case，可直接嵌入 go-zero 的 `Config` 结构由 yaml 加载（配合 `conf.UseEnv()` 支持 `${ENV}` 展开）。
 
